@@ -893,7 +893,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *utreexoblock.Block,
 
 	err = b.db.Update(func(dbTx database.Tx) error {
 		// Update best block state.
-		err := dbPutBestState(dbTx, state, node.workSum)
+		err := dbPutBestState(dbTx, state, prevNode.workSum)
 		if err != nil {
 			return err
 		}
