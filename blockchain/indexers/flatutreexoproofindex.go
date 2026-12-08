@@ -358,14 +358,9 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 		return err
 	}
 
-	err = idx.updateBlockTTLState(tipHeight)
-	if err != nil {
-		return err
-	}
-
 	// Nothing to do if we're not pruned.
 	if !idx.config.Pruned {
-		return nil
+		return idx.updateBlockTTLState(tipHeight)
 	}
 
 	// We're here because the node is pruned.
