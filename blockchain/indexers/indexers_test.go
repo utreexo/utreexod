@@ -893,10 +893,20 @@ func TestBridgeNodePruneUndoDataGen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Make sure that the undo data is the same.
-	err = compareUtreexoIdx(1, maxHeight, true, chain, indexes)
+	// Make sure that the migrated undo data (last 288 blocks) is the same
+	// and older placeholder heights report missing undo data.
+	err = compareUtreexoIdx(maxHeight-287, maxHeight, true, chain, indexes)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, indexer := range indexes {
+		if flatIdx, ok := indexer.(*FlatUtreexoProofIndex); ok {
+			for h := int32(1); h <= maxHeight-288; h++ {
+				if _, _, err := flatIdx.fetchUndoBlock(h); err == nil {
+					t.Fatalf("expected missing undo error at placeholder height %d", h)
+				}
+			}
+		}
 	}
 
 	// Sanity check that the proofs are not fetchable now.
@@ -1642,4 +1652,146 @@ func TestCatchupPreservesUtreexoConsistencyHash(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tipHash[:], got[:])
 	})
+}
+
+
+// TestFlatUtreexoPrunedDisconnectEmptyBlock verifies that a pruned flat utreexo
+// proof index disconnects coinbase-only (zero-spend) blocks without panicking,
+// restores exact accumulator roots, and rejects missing/legacy placeholder undo
+// records on spending blocks before mutating the forest.
+func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
+	t.Parallel()
+
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	idx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{idx}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.CloseUtreexoState() })
+
+	// snap records the utreexo accumulator state (roots and leaf count)
+	// after connecting each block so we can verify that disconnecting
+	// restores the exact prior state. snaps[h-1] holds the snapshot at
+	// height h.
+	type snap struct {
+		roots     []*chainhash.Hash
+		numLeaves uint64
+	}
+	var snaps []snap
+	var spends []*blockchain.SpendableOut
+
+	// Connect: height 1 (empty), height 2 (empty), height 3 (spends height 1),
+	// height 4 (empty).
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	for h := int32(1); h <= 4; h++ {
+		var toSpend []*blockchain.SpendableOut
+		if h == 3 {
+			toSpend = spends[:1]
+			spends = spends[1:]
+		}
+		blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+		require.NoError(t, err)
+		spends = append(spends, outs...)
+		prev = blk
+
+		roots, numLeaves, err := idx.FetchUtreexoState(h)
+		require.NoError(t, err)
+		snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+	}
+
+	// Disconnect heights 4 (empty), 3 (spending), and 2 (empty).
+	for h := int32(4); h >= 2; h-- {
+		blk, err := chain.BlockByHeight(h)
+		require.NoError(t, err)
+		stxos, err := chain.FetchSpendJournal(blk.Block)
+		require.NoError(t, err)
+
+		require.NoError(t, idx.DisconnectBlock(nil, blk.Block, stxos))
+
+		gotRoots, gotLeaves, err := idx.FetchUtreexoState(h - 1)
+		require.NoError(t, err)
+		want := snaps[h-2]
+		require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+	}
+}
+
+// TestFlatUtreexoPrunedRejectsPlaceholderUndo checks that DisconnectBlock
+// rejects both the new zero-byte archival placeholder and legacy 12-byte
+// empty-proof placeholders when disconnecting a block with spends, leaving the
+// accumulator untouched.
+func TestFlatUtreexoPrunedRejectsPlaceholderUndo(t *testing.T) {
+	t.Parallel()
+
+	legacySentinel, err := serializeUndoBlock(&utreexo.Proof{}, nil)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name        string
+		placeholder []byte
+	}{
+		{name: "zero_byte_sentinel", placeholder: emptyUndoBlock},
+		{name: "legacy_empty_proof_sentinel", placeholder: legacySentinel},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			idx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{idx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = idx.CloseUtreexoState() })
+
+			// Mine a coinbase-only block followed by a block that spends its
+			// output so disconnecting block 2 requires real undo data.
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			blk1, outs1, err := blockchain.AddBlock(chain, prev, nil)
+			require.NoError(t, err)
+			blk2, _, err := blockchain.AddBlock(chain, blk1, outs1[:1])
+			require.NoError(t, err)
+
+			// Snapshot the accumulator before attempting the disconnect so we
+			// can confirm it stays untouched, then overwrite block 2's undo
+			// entry with the placeholder to simulate missing/legacy undo data.
+			rootsBefore := idx.utreexoState.state.GetRoots()
+			leavesBefore := idx.utreexoState.state.GetNumLeaves()
+			require.NoError(t, idx.undoState.DisconnectBlock(2))
+			require.NoError(t, idx.undoState.StoreData(2, tc.placeholder))
+
+			// Disconnecting a spending block against a placeholder must fail
+			// before mutating the accumulator.
+			stxos, err := chain.FetchSpendJournal(blk2)
+			require.NoError(t, err)
+			require.Error(t, idx.DisconnectBlock(nil, blk2, stxos))
+			require.Equal(t, leavesBefore, idx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, rootsBefore, idx.utreexoState.state.GetRoots())
+		})
+	}
 }

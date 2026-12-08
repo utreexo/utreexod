@@ -90,8 +90,9 @@ var (
 
 	// emptyUndoBlock is used as a placeholder in the undo files for when the
 	// node is not pruned. We need to place something since the undo files
-	// expect data to be written per block.
-	emptyUndoBlock, _ = serializeUndoBlock(&utreexo.Proof{}, nil)
+	// expect data to be written per block. Using an empty payload keeps it
+	// distinct from a valid serialized zero-spend undo block.
+	emptyUndoBlock = []byte{}
 )
 
 // Ensure the UtreexoProofIndex type implements the Indexer interface.
@@ -1138,7 +1139,13 @@ func (idx *FlatUtreexoProofIndex) getUndoData(block *btcutil.Block) (
 		}
 	}
 
-	_, outCount, _, outskip := blockchain.DedupeBlock(block)
+	inCount, outCount, inskip, outskip := blockchain.DedupeBlock(block)
+	expectedDels := inCount - len(block.Transactions()[0].MsgTx().TxIn) - len(inskip)
+	if len(delHashes) != expectedDels {
+		return nil, nil, nil, nil, fmt.Errorf("missing or invalid undo block for "+
+			"height %d: expected %d deleted leaves, got %d",
+			block.Height(), expectedDels, len(delHashes))
+	}
 	adds := blockchain.BlockToAddLeaves(block, outskip, outCount)
 	for _, add := range adds {
 		addHashes = append(addHashes, add.LeafHash())
@@ -1679,8 +1686,8 @@ func (idx *FlatUtreexoProofIndex) fetchUndoBlock(height int32) (*utreexo.Proof, 
 		return nil, nil, err
 	}
 
-	if bytes.Equal(undoBytes, emptyUndoBlock) {
-		return nil, nil, nil
+	if len(undoBytes) == 0 {
+		return nil, nil, fmt.Errorf("no undo block for height %d", height)
 	}
 
 	return deserializeUndoBlock(undoBytes)
