@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -209,6 +210,18 @@ func (idx *FlatUtreexoProofIndex) consistentFlatFileState(tipHeight int32) error
 				bestHeight--
 			}
 		}
+
+		if idx.proofStatsState.BestHeight() != 0 &&
+			tipHeight < idx.proofStatsState.BestHeight() {
+			bestHeight := idx.proofStatsState.BestHeight()
+			for tipHeight != bestHeight && bestHeight > 0 {
+				err := idx.proofStatsState.DisconnectBlock(bestHeight)
+				if err != nil {
+					return err
+				}
+				bestHeight--
+			}
+		}
 	}
 
 	if idx.undoState.BestHeight() != 0 &&
@@ -223,17 +236,6 @@ func (idx *FlatUtreexoProofIndex) consistentFlatFileState(tipHeight int32) error
 		}
 	}
 
-	if idx.proofStatsState.BestHeight() != 0 &&
-		tipHeight < idx.proofStatsState.BestHeight() {
-		bestHeight := idx.proofStatsState.BestHeight()
-		for tipHeight != bestHeight && bestHeight > 0 {
-			err := idx.proofStatsState.DisconnectBlock(bestHeight)
-			if err != nil {
-				return err
-			}
-			bestHeight--
-		}
-	}
 	if idx.rootsState.BestHeight() != 0 &&
 		tipHeight < idx.rootsState.BestHeight() {
 		bestHeight := idx.rootsState.BestHeight()
@@ -366,82 +368,156 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 	// We're here because the node is pruned.
 	//
 	// If the node is pruned, then we need to check if it started off as
-	// a pruned node or if the user switch to being a pruned node.
+	// a pruned node or if the user switched from an archival node to a
+	// pruned node.
 	proofPath := flatFilePath(idx.config.DataDir, flatUtreexoProofName)
 	_, err = os.Stat(proofPath)
 	if err != nil {
-		// If the error isn't nil, that means the proofpath
-		// doesn't exist.
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 
-	// Nothing to do if the best height is 0.
-	bestHeight := chain.BestSnapshot().Height
+	return idx.migrateArchivalToPruned()
+}
+
+// migrateArchivalToPruned converts an archival flat utreexo proof index into a
+// pruned index by building up to 288 undo blocks from the existing archival
+// proof files and then removing the archival flat files.
+func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned() error {
+	// Always close and clear archival flatfile handles (whether opened here
+	// or previously held on an archival instance) before returning.
+	defer func() { _ = idx.closeArchivalFlatFiles() }()
+
+	// Migrate up to min(undoState.BestHeight(), chainHeight).
+	bestHeight := idx.undoState.BestHeight()
+	if chainHeight := idx.chain.BestSnapshot().Height; chainHeight < bestHeight {
+		bestHeight = chainHeight
+	}
 	if bestHeight <= 0 {
-		return nil
+		return idx.removeArchivalFlatFiles()
 	}
 
-	// Make undo blocks for blocks up to 288 block from the tip. 288 since
+	// When a pruned node restarts on an archival datadir, NewFlatUtreexoProofIndex
+	// skipped opening targetState, proofState, and leafDataState. Load them
+	// temporarily so we can read the last 288 proofs before deleting them.
+	if idx.targetState.mtx == nil {
+		targetState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoTargetName)
+		if err != nil {
+			return err
+		}
+		idx.targetState = *targetState
+	}
+	if idx.proofState.mtx == nil {
+		proofState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoProofName)
+		if err != nil {
+			return err
+		}
+		idx.proofState = *proofState
+	}
+	if idx.leafDataState.mtx == nil {
+		leafDataState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoLeafDataName)
+		if err != nil {
+			return err
+		}
+		idx.leafDataState = *leafDataState
+	}
+
+	// Make undo blocks for blocks up to 288 blocks from the tip. 288 since
 	// that's the basis used for NODE_NETWORK_LIMITED. Reorgs that go past
 	// that are gonna be problematic anyways.
 	undoCount := int32(288)
-
-	// The bestHeight is less than 288, then just undo all the blocks we have.
 	if undoCount > bestHeight {
 		undoCount = bestHeight
 	}
 
-	// Disconnect blocks.
-	for i := int32(0); i < undoCount; i++ {
-		height := bestHeight - i
-		err = idx.undoState.DisconnectBlock(height)
-		if err != nil {
-			return err
-		}
+	// Reconstruct all undo records before mutating undoState so a read error
+	// cannot leave undoState truncated.
+	type undoRecord struct {
+		height    int32
+		proof     utreexo.Proof
+		delHashes []utreexo.Hash
 	}
-
+	records := make([]undoRecord, 0, undoCount)
 	for height := bestHeight - (undoCount - 1); height <= bestHeight; height++ {
 		ud, err := idx.fetchUtreexoProof(height)
 		if err != nil {
 			return err
 		}
 
-		// Fetch block.
 		block, err := idx.chain.BlockByHeight(height)
 		if err != nil {
 			return err
 		}
 
-		// Generate the data for the undo block.
 		delHashes, err := idx.chain.ReconstructUData(ud, *block.Hash())
 		if err != nil {
 			return err
 		}
 
-		// Store undo block.
-		err = idx.storeUndoBlock(height, &ud.AccProof, delHashes)
-		if err != nil {
+		records = append(records, undoRecord{
+			height:    height,
+			proof:     ud.AccProof,
+			delHashes: delHashes,
+		})
+	}
+
+	// Disconnect the placeholder undo entries and replace them with real undo data.
+	for i := int32(0); i < undoCount; i++ {
+		height := bestHeight - i
+		if err := idx.undoState.DisconnectBlock(height); err != nil {
 			return err
 		}
 	}
+	for i := range records {
+		if err := idx.storeUndoBlock(records[i].height, &records[i].proof, records[i].delHashes); err != nil {
+			return err
+		}
+	}
+	if err := idx.undoState.Sync(); err != nil {
+		return err
+	}
 
-	// Remove all the proofs as we don't serve proofs as a
+	return idx.removeArchivalFlatFiles()
+}
+
+// closeArchivalFlatFiles closes and clears all archival flatfile handles
+// (whether opened during migration or previously held on an archival instance).
+func (idx *FlatUtreexoProofIndex) closeArchivalFlatFiles() error {
+	var errs []error
+	for _, s := range []*FlatFileState{
+		&idx.targetState, &idx.proofState,
+		&idx.leafDataState, &idx.ttlState,
+		&idx.proofStatsState,
+	} {
+		errs = append(errs, s.Close())
+		*s = FlatFileState{}
+	}
+	return errors.Join(errs...)
+}
+
+// removeArchivalFlatFiles closes archival file descriptors and deletes the
+// archival proof, target, leaf data, TTL, and proof stat flat files.
+func (idx *FlatUtreexoProofIndex) removeArchivalFlatFiles() error {
+	// Close archival file descriptors before removing their directories.
+	if err := idx.closeArchivalFlatFiles(); err != nil {
+		return err
+	}
+
+	// Remove all archival proof/TTL files as we don't serve proofs as a
 	// pruned bridge node.
-	err = deleteFlatFile(proofPath)
-	if err != nil {
-		return err
+	archivalNames := []string{
+		flatUtreexoProofName,
+		flatUtreexoTargetName,
+		flatUtreexoLeafDataName,
+		flatTTLsName,
+		flatUtreexoProofStatsName,
 	}
-	targetPath := flatFilePath(idx.config.DataDir, flatUtreexoTargetName)
-	err = deleteFlatFile(targetPath)
-	if err != nil {
-		return err
-	}
-
-	// Delete proof stat file since it's not relevant to a pruned bridge node.
-	proofStatPath := flatFilePath(idx.config.DataDir, flatUtreexoProofStatsName)
-	err = deleteFlatFile(proofStatPath)
-	if err != nil {
-		return err
+	for _, name := range archivalNames {
+		if err := deleteFlatFile(flatFilePath(idx.config.DataDir, name)); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1997,6 +2073,17 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 			return nil, err
 		}
 		idx.ttlState = *ttlsState
+
+		proofStatsState, err := loadFlatFileState(dataDir, flatUtreexoProofStatsName)
+		if err != nil {
+			return nil, err
+		}
+		idx.proofStatsState = *proofStatsState
+
+		err = idx.pStats.InitPStats(proofStatsState)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Init the undo block state.
@@ -2006,22 +2093,11 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 	}
 	idx.undoState = *undoState
 
-	proofStatsState, err := loadFlatFileState(dataDir, flatUtreexoProofStatsName)
-	if err != nil {
-		return nil, err
-	}
-	idx.proofStatsState = *proofStatsState
-
 	rootsState, err := loadFlatFileState(dataDir, flatUtreexoRootsName)
 	if err != nil {
 		return nil, err
 	}
 	idx.rootsState = *rootsState
-
-	err = idx.pStats.InitPStats(proofStatsState)
-	if err != nil {
-		return nil, err
-	}
 
 	return idx, nil
 }
