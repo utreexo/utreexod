@@ -205,12 +205,11 @@ func (idx *FlatUtreexoProofIndex) Flush(bestHash *chainhash.Hash, mode blockchai
 		// not cover independent database flushes or make the files transactional.
 		states := []*FlatFileState{
 			&idx.undoState,
-			&idx.proofStatsState,
 			&idx.rootsState,
 		}
 		if !idx.config.Pruned {
 			states = append(states, &idx.targetState, &idx.proofState,
-				&idx.leafDataState, &idx.ttlState)
+				&idx.leafDataState, &idx.ttlState, &idx.proofStatsState)
 		}
 		for _, state := range states {
 			if err := state.Sync(); err != nil {

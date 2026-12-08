@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,6 +77,11 @@ const (
 
 	// size of a uint32. Shame go std lib doesn't provide it.
 	uint32Size = 4
+
+	// prunedUndoBlockWindow is the number of trailing blocks for which a pruned
+	// flat index keeps real undo records during archival-to-pruned migration and
+	// catch-up. This matches the 288-block NODE_NETWORK_LIMITED window.
+	prunedUndoBlockWindow = int32(288)
 )
 
 var (
@@ -209,6 +215,18 @@ func (idx *FlatUtreexoProofIndex) consistentFlatFileState(tipHeight int32) error
 				bestHeight--
 			}
 		}
+
+		if idx.proofStatsState.BestHeight() != 0 &&
+			tipHeight < idx.proofStatsState.BestHeight() {
+			bestHeight := idx.proofStatsState.BestHeight()
+			for tipHeight != bestHeight && bestHeight > 0 {
+				err := idx.proofStatsState.DisconnectBlock(bestHeight)
+				if err != nil {
+					return err
+				}
+				bestHeight--
+			}
+		}
 	}
 
 	if idx.undoState.BestHeight() != 0 &&
@@ -223,17 +241,6 @@ func (idx *FlatUtreexoProofIndex) consistentFlatFileState(tipHeight int32) error
 		}
 	}
 
-	if idx.proofStatsState.BestHeight() != 0 &&
-		tipHeight < idx.proofStatsState.BestHeight() {
-		bestHeight := idx.proofStatsState.BestHeight()
-		for tipHeight != bestHeight && bestHeight > 0 {
-			err := idx.proofStatsState.DisconnectBlock(bestHeight)
-			if err != nil {
-				return err
-			}
-			bestHeight--
-		}
-	}
 	if idx.rootsState.BestHeight() != 0 &&
 		tipHeight < idx.rootsState.BestHeight() {
 		bestHeight := idx.rootsState.BestHeight()
@@ -366,82 +373,162 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 	// We're here because the node is pruned.
 	//
 	// If the node is pruned, then we need to check if it started off as
-	// a pruned node or if the user switch to being a pruned node.
+	// a pruned node or if the user switched from an archival node to a
+	// pruned node.
 	proofPath := flatFilePath(idx.config.DataDir, flatUtreexoProofName)
 	_, err = os.Stat(proofPath)
 	if err != nil {
-		// If the error isn't nil, that means the proofpath
-		// doesn't exist.
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 
-	// Nothing to do if the best height is 0.
-	bestHeight := chain.BestSnapshot().Height
+	return idx.migrateArchivalToPruned(tipHeight)
+}
+
+// migrateArchivalToPruned converts an archival flat utreexo proof index into a
+// pruned index by building up to 288 undo blocks from the existing archival
+// proof files and then removing the archival flat files.
+func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(tipHeight int32) error {
+	// Always close and clear archival flatfile handles (whether opened here
+	// or previously held on an archival instance) before returning.
+	defer func() { _ = idx.closeArchivalFlatFiles() }()
+
+	// Derive the target height from the persisted index tip rather than
+	// undoState.BestHeight() so an interrupted migration retry cannot target a
+	// shortened undo file and delete archival proofs prematurely.
+	bestHeight := tipHeight
 	if bestHeight <= 0 {
-		return nil
+		return idx.removeArchivalFlatFiles()
 	}
 
-	// Make undo blocks for blocks up to 288 block from the tip. 288 since
-	// that's the basis used for NODE_NETWORK_LIMITED. Reorgs that go past
-	// that are gonna be problematic anyways.
-	undoCount := int32(288)
-
-	// The bestHeight is less than 288, then just undo all the blocks we have.
-	if undoCount > bestHeight {
-		undoCount = bestHeight
-	}
-
-	// Disconnect blocks.
-	for i := int32(0); i < undoCount; i++ {
-		height := bestHeight - i
-		err = idx.undoState.DisconnectBlock(height)
+	// When a pruned node restarts on an archival datadir, NewFlatUtreexoProofIndex
+	// skipped opening targetState, proofState, and leafDataState. Load them
+	// temporarily so we can read the last 288 proofs before deleting them.
+	if idx.targetState.mtx == nil {
+		targetState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoTargetName)
 		if err != nil {
 			return err
 		}
+		idx.targetState = *targetState
+	}
+	if idx.proofState.mtx == nil {
+		proofState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoProofName)
+		if err != nil {
+			return err
+		}
+		idx.proofState = *proofState
+	}
+	if idx.leafDataState.mtx == nil {
+		leafDataState, err := loadFlatFileState(idx.config.DataDir, flatUtreexoLeafDataName)
+		if err != nil {
+			return err
+		}
+		idx.leafDataState = *leafDataState
 	}
 
-	for height := bestHeight - (undoCount - 1); height <= bestHeight; height++ {
+	// Make undo blocks for blocks up to 288 blocks from the tip. 288 since
+	// that's the basis used for NODE_NETWORK_LIMITED. Reorgs that go past
+	// that are gonna be problematic anyways.
+	undoCount := prunedUndoBlockWindow
+	if undoCount > bestHeight {
+		undoCount = bestHeight
+	}
+	startHeight := bestHeight - (undoCount - 1)
+
+	// Reconstruct all undo records before mutating undoState so a read error
+	// cannot leave undoState truncated.
+	type undoRecord struct {
+		height    int32
+		proof     utreexo.Proof
+		delHashes []utreexo.Hash
+	}
+	records := make([]undoRecord, 0, undoCount)
+	for height := startHeight; height <= bestHeight; height++ {
 		ud, err := idx.fetchUtreexoProof(height)
 		if err != nil {
 			return err
 		}
 
-		// Fetch block.
 		block, err := idx.chain.BlockByHeight(height)
 		if err != nil {
 			return err
 		}
 
-		// Generate the data for the undo block.
 		delHashes, err := idx.chain.ReconstructUData(ud, *block.Hash())
 		if err != nil {
 			return err
 		}
 
-		// Store undo block.
-		err = idx.storeUndoBlock(height, &ud.AccProof, delHashes)
-		if err != nil {
+		records = append(records, undoRecord{
+			height:    height,
+			proof:     ud.AccProof,
+			delHashes: delHashes,
+		})
+	}
+
+	// Position undoState at startHeight-1 so retries after a crash or error
+	// during disconnect, store, or sync converge cleanly to bestHeight.
+	for h := idx.undoState.BestHeight(); h >= startHeight; h-- {
+		if err := idx.undoState.DisconnectBlock(h); err != nil {
 			return err
 		}
 	}
-
-	// Remove all the proofs as we don't serve proofs as a
-	// pruned bridge node.
-	err = deleteFlatFile(proofPath)
-	if err != nil {
+	for h := idx.undoState.BestHeight() + 1; h < startHeight; h++ {
+		if err := idx.undoState.StoreData(h, emptyUndoBlock); err != nil {
+			return fmt.Errorf("pad undoblock at height %d: %w", h, err)
+		}
+	}
+	for i := range records {
+		if err := idx.storeUndoBlock(records[i].height, &records[i].proof, records[i].delHashes); err != nil {
+			return err
+		}
+	}
+	if err := idx.undoState.Sync(); err != nil {
 		return err
 	}
-	targetPath := flatFilePath(idx.config.DataDir, flatUtreexoTargetName)
-	err = deleteFlatFile(targetPath)
-	if err != nil {
+
+	return idx.removeArchivalFlatFiles()
+}
+
+// closeArchivalFlatFiles closes and clears all archival flatfile handles
+// (whether opened during migration or previously held on an archival instance).
+func (idx *FlatUtreexoProofIndex) closeArchivalFlatFiles() error {
+	var errs []error
+	for _, s := range []*FlatFileState{
+		&idx.targetState, &idx.proofState,
+		&idx.leafDataState, &idx.ttlState,
+		&idx.proofStatsState,
+	} {
+		errs = append(errs, s.Close())
+		*s = FlatFileState{}
+	}
+	return errors.Join(errs...)
+}
+
+// removeArchivalFlatFiles closes archival file descriptors and deletes the
+// archival proof, target, leaf data, TTL, and proof stat flat files.
+func (idx *FlatUtreexoProofIndex) removeArchivalFlatFiles() error {
+	// Close archival file descriptors before removing their directories.
+	if err := idx.closeArchivalFlatFiles(); err != nil {
 		return err
 	}
 
-	// Delete proof stat file since it's not relevant to a pruned bridge node.
-	proofStatPath := flatFilePath(idx.config.DataDir, flatUtreexoProofStatsName)
-	err = deleteFlatFile(proofStatPath)
-	if err != nil {
-		return err
+	// Remove all archival proof/TTL files as we don't serve proofs as a
+	// pruned bridge node. Delete proof_flat first because Init uses its
+	// presence as the migration sentinel after undoState has been synced.
+	archivalNames := []string{
+		flatUtreexoProofName,
+		flatUtreexoTargetName,
+		flatUtreexoLeafDataName,
+		flatTTLsName,
+		flatUtreexoProofStatsName,
+	}
+	for _, name := range archivalNames {
+		if err := deleteFlatFile(flatFilePath(idx.config.DataDir, name)); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1997,6 +2084,17 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 			return nil, err
 		}
 		idx.ttlState = *ttlsState
+
+		proofStatsState, err := loadFlatFileState(dataDir, flatUtreexoProofStatsName)
+		if err != nil {
+			return nil, err
+		}
+		idx.proofStatsState = *proofStatsState
+
+		err = idx.pStats.InitPStats(proofStatsState)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Init the undo block state.
@@ -2006,22 +2104,11 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 	}
 	idx.undoState = *undoState
 
-	proofStatsState, err := loadFlatFileState(dataDir, flatUtreexoProofStatsName)
-	if err != nil {
-		return nil, err
-	}
-	idx.proofStatsState = *proofStatsState
-
 	rootsState, err := loadFlatFileState(dataDir, flatUtreexoRootsName)
 	if err != nil {
 		return nil, err
 	}
 	idx.rootsState = *rootsState
-
-	err = idx.pStats.InitPStats(proofStatsState)
-	if err != nil {
-		return nil, err
-	}
 
 	return idx, nil
 }

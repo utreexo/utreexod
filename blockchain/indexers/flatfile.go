@@ -7,6 +7,7 @@ package indexers
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -452,6 +453,26 @@ func (ff *FlatFileState) Sync() error {
 		return err
 	}
 	return ff.offsetFile.Sync()
+}
+
+// Close closes the underlying data and offset files if open.
+func (ff *FlatFileState) Close() error {
+	if ff == nil || ff.mtx == nil {
+		return nil
+	}
+	ff.mtx.Lock()
+	defer ff.mtx.Unlock()
+
+	var dataErr, offsetErr error
+	if ff.dataFile != nil {
+		dataErr = ff.dataFile.Close()
+		ff.dataFile = nil
+	}
+	if ff.offsetFile != nil {
+		offsetErr = ff.offsetFile.Close()
+		ff.offsetFile = nil
+	}
+	return errors.Join(dataErr, offsetErr)
 }
 
 // deleteFileFile removes the flat file state directory and all the contents
