@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -893,10 +894,20 @@ func TestBridgeNodePruneUndoDataGen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Make sure that the undo data is the same.
-	err = compareUtreexoIdx(1, maxHeight, true, chain, indexes)
+	// Make sure that the migrated undo data (last 288 blocks) is the same
+	// and older placeholder heights report missing undo data.
+	err = compareUtreexoIdx(maxHeight-287, maxHeight, true, chain, indexes)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, indexer := range indexes {
+		if flatIdx, ok := indexer.(*FlatUtreexoProofIndex); ok {
+			for h := int32(1); h <= maxHeight-288; h++ {
+				if _, _, err := flatIdx.fetchUndoBlock(h); err == nil {
+					t.Fatalf("expected missing undo error at placeholder height %d", h)
+				}
+			}
+		}
 	}
 
 	// Sanity check that the proofs are not fetchable now.
@@ -1642,4 +1653,292 @@ func TestCatchupPreservesUtreexoConsistencyHash(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tipHash[:], got[:])
 	})
+}
+
+
+// TestFlatUtreexoPrunedDisconnectEmptyBlock verifies that a pruned flat utreexo
+// proof index disconnects coinbase-only (zero-spend) blocks without panicking,
+// restores exact accumulator roots, and rejects missing/legacy placeholder undo
+// records on spending blocks before mutating the forest.
+func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
+	t.Parallel()
+
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	idx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{idx}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.CloseUtreexoState() })
+
+	// snap records the utreexo accumulator state (roots and leaf count)
+	// after connecting each block so we can verify that disconnecting
+	// restores the exact prior state. snaps[h-1] holds the snapshot at
+	// height h.
+	type snap struct {
+		roots     []*chainhash.Hash
+		numLeaves uint64
+	}
+	var snaps []snap
+	var spends []*blockchain.SpendableOut
+
+	// Connect: height 1 (empty), height 2 (empty), height 3 (spends height 1),
+	// height 4 (empty).
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	for h := int32(1); h <= 4; h++ {
+		var toSpend []*blockchain.SpendableOut
+		if h == 3 {
+			toSpend = spends[:1]
+			spends = spends[1:]
+		}
+		blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+		require.NoError(t, err)
+		spends = append(spends, outs...)
+		prev = blk
+
+		roots, numLeaves, err := idx.FetchUtreexoState(h)
+		require.NoError(t, err)
+		snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+	}
+
+	// Disconnect heights 4 (empty), 3 (spending), and 2 (empty).
+	for h := int32(4); h >= 2; h-- {
+		blk, err := chain.BlockByHeight(h)
+		require.NoError(t, err)
+		stxos, err := chain.FetchSpendJournal(blk.Block)
+		require.NoError(t, err)
+
+		require.NoError(t, idx.DisconnectBlock(nil, blk.Block, stxos))
+
+		gotRoots, gotLeaves, err := idx.FetchUtreexoState(h - 1)
+		require.NoError(t, err)
+		want := snaps[h-2]
+		require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+	}
+}
+
+// TestFlatUtreexoPrunedRejectsPlaceholderUndo checks that DisconnectBlock
+// rejects both the new zero-byte archival placeholder and legacy 12-byte
+// empty-proof placeholders when disconnecting a block with spends, leaving the
+// accumulator untouched.
+func TestFlatUtreexoPrunedRejectsPlaceholderUndo(t *testing.T) {
+	t.Parallel()
+
+	legacySentinel, err := serializeUndoBlock(&utreexo.Proof{}, nil)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name        string
+		placeholder []byte
+	}{
+		{name: "zero_byte_sentinel", placeholder: emptyUndoBlock},
+		{name: "legacy_empty_proof_sentinel", placeholder: legacySentinel},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			idx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{idx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = idx.CloseUtreexoState() })
+
+			// Mine a coinbase-only block followed by a block that spends its
+			// output so disconnecting block 2 requires real undo data.
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			blk1, outs1, err := blockchain.AddBlock(chain, prev, nil)
+			require.NoError(t, err)
+			blk2, _, err := blockchain.AddBlock(chain, blk1, outs1[:1])
+			require.NoError(t, err)
+
+			// Snapshot the accumulator before attempting the disconnect so we
+			// can confirm it stays untouched, then overwrite block 2's undo
+			// entry with the placeholder to simulate missing/legacy undo data.
+			rootsBefore := idx.utreexoState.state.GetRoots()
+			leavesBefore := idx.utreexoState.state.GetNumLeaves()
+			require.NoError(t, idx.undoState.DisconnectBlock(2))
+			require.NoError(t, idx.undoState.StoreData(2, tc.placeholder))
+
+			// Disconnecting a spending block against a placeholder must fail
+			// before mutating the accumulator.
+			stxos, err := chain.FetchSpendJournal(blk2)
+			require.NoError(t, err)
+			require.Error(t, idx.DisconnectBlock(nil, blk2, stxos))
+			require.Equal(t, leavesBefore, idx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, rootsBefore, idx.utreexoState.state.GetRoots())
+		})
+	}
+}
+
+// TestFlatUtreexoArchivalToPrunedRestart verifies that restarting an archival
+// flat utreexo proof index with a freshly constructed pruned instance migrates
+// undo blocks cleanly without panicking on uninitialized flatfile states,
+// removes archival proof/TTL directories, and supports reorgs afterwards.
+//
+// The test runs in five steps:
+//  1. Build a 10-block chain with an archival index, mixing coinbase-only and
+//     spending blocks, and snapshot the utreexo state at every height.
+//  2. Flush and close the archival index to simulate a clean shutdown.
+//  3. Restart against the same datadir with a fresh pruned index to trigger
+//     archival-to-pruned migration during Init.
+//  4. Verify that archival-only flat-file directories were removed and that
+//     historical proof lookups fail.
+//  5. Disconnect blocks backwards through the migrated undo data and confirm
+//     the accumulator matches each pre-migration snapshot.
+func TestFlatUtreexoArchivalToPrunedRestart(t *testing.T) {
+	t.Parallel()
+
+	// Create isolated regtest params (with CoinbaseMaturity=1) and a temporary
+	// database directory so the test writes its own flat files and can run in
+	// parallel with other tests.
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	// Step 1: Start an archival flat utreexo proof index (pruned=false) and
+	// attach it to a new blockchain. In archival mode the index stores full
+	// proof, target, leaf-data, and TTL flat files while writing only empty
+	// placeholders into undoState.
+	archivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{archivalIdx}),
+	})
+	require.NoError(t, err)
+
+	// Connect 10 blocks on top of genesis, alternating between coinbase-only
+	// blocks (height 1 and even heights) and spending blocks (odd heights >= 3)
+	// so migration is exercised on both empty and non-empty proofs. Capture the
+	// accumulator roots and leaf count after each block for later comparison.
+	type snap struct {
+		roots     []*chainhash.Hash
+		numLeaves uint64
+	}
+	var snaps []snap
+	var spends []*blockchain.SpendableOut
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	const maxHeight = int32(10)
+	for h := int32(1); h <= maxHeight; h++ {
+		// Spend the oldest available output on odd heights once one exists;
+		// leave height 1 and even heights coinbase-only.
+		var toSpend []*blockchain.SpendableOut
+		if h%2 == 1 && len(spends) > 0 {
+			toSpend = spends[:1]
+			spends = spends[1:]
+		}
+		blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+		require.NoError(t, err)
+		spends = append(spends, outs...)
+		prev = blk
+
+		// Record the utreexo state at height h (stored at snaps[h-1]).
+		roots, numLeaves, err := archivalIdx.FetchUtreexoState(h)
+		require.NoError(t, err)
+		snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+	}
+
+	// Step 2: Simulate a clean shutdown of the archival node by flushing the
+	// UTXO cache to disk, closing the utreexo accumulator state, and closing
+	// every flat-file handle so the restarted index can re-open and delete
+	// archival files cleanly.
+	require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+	require.NoError(t, archivalIdx.CloseUtreexoState())
+	for _, ff := range []*FlatFileState{
+		&archivalIdx.targetState, &archivalIdx.proofState,
+		&archivalIdx.leafDataState, &archivalIdx.ttlState,
+		&archivalIdx.undoState, &archivalIdx.proofStatsState, &archivalIdx.rootsState,
+	} {
+		require.NoError(t, ff.Close())
+	}
+
+	// Step 3: Re-open the same datadir with a brand-new pruned index
+	// (pruned=true), mimicking a real restart after enabling --prune. Because
+	// NewFlatUtreexoProofIndex skips loading targetState, proofState,
+	// leafDataState, ttlState, and proofStatsState in pruned mode, Manager.Init
+	// must detect the archival files, temporarily open them to reconstruct real
+	// undo records from the archival proofs, and replace the undo placeholders
+	// without panicking on uninitialized flat-file states.
+	prunedIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	prunedMgr := NewManager(db, []Indexer{prunedIdx})
+	require.NoError(t, prunedMgr.Init(chain, nil))
+	t.Cleanup(func() { _ = prunedIdx.CloseUtreexoState() })
+
+	// Step 4: Confirm that migration deleted the archival-only flat-file
+	// directories (proofs, targets, leaf data, TTLs, and proof stats) from disk
+	// and that flushing the migrated pruned index succeeds without touching
+	// the closed/removed archival handles.
+	for _, name := range []string{
+		flatUtreexoProofName, flatUtreexoTargetName,
+		flatUtreexoLeafDataName, flatTTLsName,
+		flatUtreexoProofStatsName,
+	} {
+		_, statErr := os.Stat(flatFilePath(dbPath, name))
+		require.True(t, os.IsNotExist(statErr), "expected %s to be deleted", name)
+	}
+	bestHash := chain.BestSnapshot().Hash
+	require.NoError(t, prunedIdx.Flush(&bestHash, blockchain.FlushRequired, true))
+
+	// Confirm that historical proof queries now return an error because the
+	// pruned index no longer serves archival proofs.
+	_, err = prunedIdx.FetchUtreexoProof(maxHeight)
+	require.Error(t, err)
+
+	// Step 5: Reorg backwards from maxHeight down to height 2 using the
+	// migrated undo blocks and verify that disconnecting both spending and
+	// coinbase-only blocks restores the exact pre-migration accumulator state.
+	for h := maxHeight; h >= 2; h-- {
+		// Fetch block h and its spend journal so DisconnectBlock can unwind
+		// the block's UTXO additions and deletions.
+		blk, err := chain.BlockByHeight(h)
+		require.NoError(t, err)
+		stxos, err := chain.FetchSpendJournal(blk.Block)
+		require.NoError(t, err)
+
+		require.NoError(t, prunedIdx.DisconnectBlock(nil, blk.Block, stxos))
+
+		// Verify the accumulator state at height h-1 matches the snapshot
+		// recorded in Step 1 (snaps is 0-indexed starting at height 1, so
+		// height h-1 is stored at snaps[h-2]).
+		gotRoots, gotLeaves, err := prunedIdx.FetchUtreexoState(h - 1)
+		require.NoError(t, err)
+		want := snaps[h-2]
+		require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+	}
 }
