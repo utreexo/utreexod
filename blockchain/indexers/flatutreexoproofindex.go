@@ -579,7 +579,16 @@ func (idx *FlatUtreexoProofIndex) ConnectBlock(dbTx database.Tx, block *btcutil.
 	}
 
 	if idx.proofPipeline != nil {
-		return idx.connectBlockRecord(dbTx, block, stxos)
+		if !idx.config.Pruned || block.Height() < idx.proofPipeline.undoStartHeight {
+			return idx.connectBlockRecord(dbTx, block, stxos)
+		}
+		// Entering the trailing prunedUndoBlockWindow blocks: drain and exit
+		// record mode so these blocks run through synchronous ConnectBlock,
+		// which writes real undo records and uses Forest.Modify (required for
+		// Forest.Undo to unwind deletions cleanly on reorgs).
+		if err := idx.StopProofPipeline(); err != nil {
+			return err
+		}
 	}
 
 	_, outCount, inskip, outskip := blockchain.DedupeBlock(block)
@@ -690,20 +699,7 @@ type recordItem struct {
 	numDels   int
 }
 
-// generateItem is the unit of work handed from record to the generate
-// goroutine. It carries the deletion positions consumed by
-// RehashAndProve along with the per-block data needed downstream
-// by store.
-type generateItem struct {
-	pendingDels    []uint64
-	leafDatas      []bip182.LeafData
-	createdIndexes []int32
-	height         int32
-	numAdds        int
-	numDels        int
-}
-
-// storeItem is the unit of work handed from generate to the store
+// storeItem is the unit of work handed from recordAndProve to the store
 // goroutine. It carries the outputs of RehashAndProve together
 // with the block metadata needed to write proof, roots, TTLs, and undo
 // data to disk.
@@ -718,24 +714,24 @@ type storeItem struct {
 	numDels        int
 }
 
-// proofPipeline is a 4-stage pipeline for IBD proof generation.
+// proofPipeline is a 3-stage pipeline for IBD proof generation.
 //
-// Four concurrent stages:
-//  1. Preprocess goroutine: DedupeBlock + BlockTo*Leaves + LeafHash → recordCh
-//  2. Record goroutine:     Forest.Record → genCh
-//  3. Generate goroutine:   RehashAndProve → storeCh
-//  4. Store goroutine:      serialize + write proof/roots/TTLs/undo to disk
+// Three concurrent stages:
+//  1. Preprocess goroutine:     DedupeBlock + BlockTo*Leaves + LeafHash → recordCh
+//  2. RecordAndProve goroutine: Forest.Record + RehashAndProve → storeCh
+//  3. Store goroutine:          serialize + write proof/roots/TTLs/undo to disk
 //
-// At steady state blocks N, N+1, N+2, N+3 are each in a different stage.
-// Record (stage 2) writes leaf positions in the forest.
-// RehashAndProve (stage 3) writes the parent hashes. Store
-// (stage 4) writes the proof/roots/TTL/undo flat files. Stages 2 and 3
-// serialize on the forest mutex, but stages 1 and 4 still overlap freely
-// with the forest work.
+// At steady state blocks N, N+1, N+2 are each in a different stage.
+// Forest.Record and Forest.RehashAndProve run sequentially per block in stage 2
+// (both already serialize on the forest mutex, and pairing them ensures
+// RehashAndProve captures block N's exact roots, numLeaves, and proof before
+// block N+1 is recorded), while stages 1 and 3 overlap freely with the forest
+// work.
 type proofPipeline struct {
-	rawCh  chan rawBlockItem
-	errCh  chan error    // first pipeline error (capacity 1)
-	doneCh chan struct{} // closed when preprocess() exits
+	rawCh           chan rawBlockItem
+	errCh           chan error    // first pipeline error (capacity 1)
+	doneCh          chan struct{} // closed when preprocess() exits
+	undoStartHeight int32         // first height that stores real undo data when pruned
 }
 
 // pipelineBuffer controls how many blocks can queue between stages.
@@ -743,10 +739,17 @@ const pipelineBuffer = 32
 
 // newProofPipeline starts the background goroutines.
 func newProofPipeline(idx *FlatUtreexoProofIndex) *proofPipeline {
+	var undoStartHeight int32
+	if idx.config.Pruned && idx.chain != nil {
+		// Only the last prunedUndoBlockWindow (288) blocks need real undo data
+		// during pruned catch-up; older blocks use emptyUndoBlock placeholders.
+		undoStartHeight = idx.chain.BestSnapshot().Height - (prunedUndoBlockWindow - 1)
+	}
 	pp := &proofPipeline{
-		rawCh:  make(chan rawBlockItem, pipelineBuffer),
-		errCh:  make(chan error, 1),
-		doneCh: make(chan struct{}),
+		rawCh:           make(chan rawBlockItem, pipelineBuffer),
+		errCh:           make(chan error, 1),
+		doneCh:          make(chan struct{}),
+		undoStartHeight: undoStartHeight,
 	}
 
 	go pp.preprocess(idx)
@@ -755,23 +758,20 @@ func newProofPipeline(idx *FlatUtreexoProofIndex) *proofPipeline {
 
 // preprocess is the preprocess goroutine (stage 1). It does DedupeBlock +
 // BlockTo*Leaves + LeafHash for each raw block, then hands the hashed
-// leaves off to the record goroutine. It also spawns and orchestrates the
-// record, generate, and store goroutines.
+// leaves off to the recordAndProve goroutine. It also spawns and orchestrates
+// the recordAndProve and store goroutines.
 func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 	defer close(pp.doneCh)
 
-	// recordCh connects preprocess → record goroutine.
-	// genCh connects record → generate goroutine.
-	// storeCh connects generate → store goroutine.
+	// recordCh connects preprocess → recordAndProve goroutine.
+	// storeCh connects recordAndProve → store goroutine.
 	recordCh := make(chan recordItem, pipelineBuffer)
-	genCh := make(chan generateItem, pipelineBuffer)
 	storeCh := make(chan storeItem, pipelineBuffer)
 	recordDone := make(chan struct{})
-	genDone := make(chan struct{})
 	storeDone := make(chan struct{})
 
-	// Stage 4: store. Drains storeCh; on error, reports once and keeps
-	// draining so generate is never blocked on a full storeCh.
+	// Stage 3: store. Drains storeCh; on error, reports once and keeps
+	// draining so recordAndProve is never blocked on a full storeCh.
 	go func() {
 		defer close(storeDone)
 		var stored = true
@@ -789,56 +789,32 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 		}
 	}()
 
-	// Stage 3: generate. Drains genCh; on error, reports once and keeps
-	// draining so record is never blocked on a full genCh.
+	// Stage 2: recordAndProve. Drains recordCh; on error, reports once and
+	// keeps draining so preprocess is never blocked on a full recordCh.
 	go func() {
-		defer close(genDone)
+		defer close(recordDone)
 		defer close(storeCh)
-		var generated = true
-		for item := range genCh {
-			if !generated {
+		var ok = true
+		for item := range recordCh {
+			if !ok {
 				continue
 			}
-			si, err := idx.generate(item)
+			si, err := idx.recordAndProve(item)
 			if err != nil {
 				select {
 				case pp.errCh <- err:
 				default:
 				}
-				generated = false
+				ok = false
 				continue
 			}
 			storeCh <- si
 		}
 	}()
 
-	// Stage 2: record. Drains recordCh; on error, reports once and keeps
-	// draining so preprocess is never blocked on a full recordCh.
-	go func() {
-		defer close(recordDone)
-		defer close(genCh)
-		var recorded = true
-		for item := range recordCh {
-			if !recorded {
-				continue
-			}
-			gi, err := idx.record(item)
-			if err != nil {
-				select {
-				case pp.errCh <- err:
-				default:
-				}
-				recorded = false
-				continue
-			}
-			genCh <- gi
-		}
-	}()
-
 	defer func() {
 		close(recordCh)
 		<-recordDone
-		<-genDone
 		<-storeDone
 	}()
 
@@ -887,10 +863,15 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 			addHashes[i] = lh.HashLeaf(&adds[i])
 		}
 
+		var leafDatas []bip182.LeafData
+		if !idx.config.Pruned {
+			leafDatas = dels
+		}
+
 		recordCh <- recordItem{
 			delHashes: delHashes,
 			addHashes: addHashes,
-			leafDatas: dels,
+			leafDatas: leafDatas,
 			height:    height,
 			numAdds:   len(adds),
 			numDels:   len(dels),
@@ -899,7 +880,7 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 }
 
 // stop stops the background goroutines by closing rawCh and waiting for
-// the preprocess goroutine (and the record + generate + store goroutines
+// the preprocess goroutine (and the recordAndProve + store goroutines
 // it owns) to drain and exit.
 func (pp *proofPipeline) stop() {
 	close(pp.rawCh)
@@ -918,30 +899,16 @@ func (pp *proofPipeline) stopAndCheck() error {
 	}
 }
 
-// record runs Forest.Record for the prepared block and returns a
-// generateItem carrying the deletion positions that RehashAndProve
-// will consume. Runs in the record goroutine, concurrent with the next
-// block's prepare (stage 1) and the previous block's disk writes (stage 4).
-func (idx *FlatUtreexoProofIndex) record(item recordItem) (generateItem, error) {
+// recordAndProve runs Forest.Record followed immediately by RehashAndProve for
+// a single block, returning a storeItem carrying that block's exact roots,
+// numLeaves, and proof. Runs in the forest goroutine, concurrent with the next
+// block's preprocess (stage 1) and the previous block's disk writes (stage 3).
+func (idx *FlatUtreexoProofIndex) recordAndProve(item recordItem) (storeItem, error) {
 	createdIndexes, delPositions, err := idx.utreexoState.state.Record(item.addHashes, item.delHashes)
 	if err != nil {
-		return generateItem{}, fmt.Errorf("Record at height %d: %w", item.height, err)
+		return storeItem{}, fmt.Errorf("Record at height %d: %w", item.height, err)
 	}
-	return generateItem{
-		pendingDels:    delPositions,
-		leafDatas:      item.leafDatas,
-		createdIndexes: createdIndexes,
-		height:         item.height,
-		numAdds:        item.numAdds,
-		numDels:        item.numDels,
-	}, nil
-}
-
-// generate runs RehashAndProve for the recorded block and returns
-// a storeItem carrying the outputs. Runs in the generate goroutine,
-// concurrent with the previous block's disk writes (stage 4).
-func (idx *FlatUtreexoProofIndex) generate(item generateItem) (storeItem, error) {
-	roots, numLeaves, proof, err := idx.utreexoState.state.RehashAndProve(item.pendingDels)
+	roots, numLeaves, proof, err := idx.utreexoState.state.RehashAndProve(delPositions)
 	if err != nil {
 		return storeItem{}, fmt.Errorf("RehashAndProve at height %d: %w", item.height, err)
 	}
@@ -950,7 +917,7 @@ func (idx *FlatUtreexoProofIndex) generate(item generateItem) (storeItem, error)
 		numLeaves:      numLeaves,
 		proof:          proof,
 		leafDatas:      item.leafDatas,
-		createdIndexes: item.createdIndexes,
+		createdIndexes: createdIndexes,
 		height:         item.height,
 		numAdds:        item.numAdds,
 		numDels:        item.numDels,
@@ -959,19 +926,10 @@ func (idx *FlatUtreexoProofIndex) generate(item generateItem) (storeItem, error)
 
 // store serializes and writes proof, roots, TTLs, and undo data to flat
 // files for a fully-generated block. Runs in the store goroutine,
-// concurrent with the next block's RehashAndProve (stage 3).
+// concurrent with the next block's recordAndProve (stage 2).
 func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 	if err := idx.undoState.StoreData(item.height, emptyUndoBlock); err != nil {
 		return fmt.Errorf("store undoblock at height %d: %w", item.height, err)
-	}
-	if err := idx.addEmptyTTLs(item.height, int32(item.numAdds)); err != nil {
-		return err
-	}
-	if err := idx.writeTTLs(item.height, item.createdIndexes, item.leafDatas); err != nil {
-		return err
-	}
-	if err := idx.updateBlockTTLState(item.height); err != nil {
-		return err
 	}
 
 	serialized, err := blockchain.SerializeUtreexoRoots(item.numLeaves, item.roots)
@@ -982,7 +940,25 @@ func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 		return fmt.Errorf("store roots at height %d: %w", item.height, err)
 	}
 
-	if !idx.config.Pruned && item.numDels > 0 {
+	// Pruned catch-up only uses the pipeline for blocks outside the trailing
+	// prunedUndoBlockWindow (which need only placeholder undo records and roots);
+	// skip archival TTL, proof, and proofStats flatfiles, which are not opened
+	// in pruned mode.
+	if idx.config.Pruned {
+		return nil
+	}
+
+	if err := idx.addEmptyTTLs(item.height, int32(item.numAdds)); err != nil {
+		return err
+	}
+	if err := idx.writeTTLs(item.height, item.createdIndexes, item.leafDatas); err != nil {
+		return err
+	}
+	if err := idx.updateBlockTTLState(item.height); err != nil {
+		return err
+	}
+
+	if item.numDels > 0 {
 		ud := &bip183.UData{
 			AccProof:  item.proof,
 			LeafDatas: item.leafDatas,
@@ -996,7 +972,7 @@ func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 		if err := idx.pStats.WritePStats(&idx.proofStatsState); err != nil {
 			return err
 		}
-	} else if !idx.config.Pruned {
+	} else {
 		emptyUD := &bip183.UData{AccProof: utreexo.Proof{}}
 		if err := idx.storeProof(item.height, emptyUD); err != nil {
 			return err

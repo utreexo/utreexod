@@ -2120,3 +2120,178 @@ func TestFlatUtreexoArchivalToPrunedInterruptedRecovery(t *testing.T) {
 		})
 	}
 }
+
+// TestFlatUtreexoPrunedPipelineCatchUp verifies that enabling a pruned flat
+// utreexo proof index on an existing chain catches up through the proof
+// pipeline without panicking on uninitialized archival flatfiles, writes
+// emptyUndoBlock placeholders before the trailing 288-block window and real
+// undo blocks (including for coinbase-only blocks) inside it, and supports
+// connecting new blocks and reorging backwards afterwards.
+func TestFlatUtreexoPrunedPipelineCatchUp(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		maxHeight    int32
+		disconnectTo int32
+	}{
+		{
+			name:         "short_chain",
+			maxHeight:    10,
+			disconnectTo: 2,
+		},
+		{
+			name:         "over_288_blocks",
+			maxHeight:    420,
+			disconnectTo: 133,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			// Step 1: Build a chain with no flat utreexo proof index yet,
+			// alternating coinbase-only and spending blocks. Keep a reference
+			// synchronous pruned index on a separate temp dir so we can verify
+			// that every pipeline-computed root matches ConnectBlock exactly.
+			refDir := t.TempDir()
+			refDB, err := database.Create(testDbType, refDir, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { refDB.Close() })
+			refIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, refDir, refDB.Flush)
+			require.NoError(t, err)
+			refChain, err := blockchain.New(&blockchain.Config{
+				DB:               refDB,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(refDB, []Indexer{refIdx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = refIdx.CloseUtreexoState() })
+
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+			})
+			require.NoError(t, err)
+
+			type snap struct {
+				roots     []utreexo.Hash
+				numLeaves uint64
+			}
+			snaps := make([]snap, tc.maxHeight+1)
+			var spends []*blockchain.SpendableOut
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			for h := int32(1); h <= tc.maxHeight; h++ {
+				var toSpend []*blockchain.SpendableOut
+				if h%2 == 1 && len(spends) > 0 {
+					toSpend = spends[:1]
+					spends = spends[1:]
+				}
+				blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+				require.NoError(t, err)
+				_, _, err = refChain.ProcessBlock(&utreexoblock.Block{Block: blk}, blockchain.BFNone)
+				require.NoError(t, err)
+
+				refStump, err := refIdx.fetchRoots(h)
+				require.NoError(t, err)
+				snaps[h] = snap{roots: refStump.Roots, numLeaves: refStump.NumLeaves}
+
+				spends = append(spends, outs...)
+				prev = blk
+			}
+			require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+
+			// Step 2: Restart with a freshly created pruned flat index so
+			// Manager.Init runs the proof pipeline over heights 1..maxHeight.
+			prunedIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			restartedChain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{prunedIdx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = prunedIdx.CloseUtreexoState() })
+
+			require.Equal(t, tc.maxHeight, prunedIdx.undoState.BestHeight())
+			require.Equal(t, tc.maxHeight, prunedIdx.rootsState.BestHeight())
+
+			// Pruned catch-up must not create archival-only flatfile directories.
+			for _, name := range []string{
+				flatUtreexoProofName, flatUtreexoTargetName,
+				flatUtreexoLeafDataName, flatTTLsName,
+				flatUtreexoProofStatsName,
+			} {
+				_, statErr := os.Stat(flatFilePath(dbPath, name))
+				require.True(t, os.IsNotExist(statErr), "expected %s not to exist", name)
+			}
+
+			// Every height's stored roots (both pipeline and synchronous tail)
+			// must match the synchronous reference index exactly.
+			for h := int32(1); h <= tc.maxHeight; h++ {
+				gotStump, err := prunedIdx.fetchRoots(h)
+				require.NoError(t, err)
+				require.Equal(t, snaps[h].numLeaves, gotStump.NumLeaves, "height %d stored numLeaves", h)
+				require.Equal(t, snaps[h].roots, gotStump.Roots, "height %d stored roots", h)
+			}
+
+			// Heights before the trailing 288-block undo window should hold
+			// emptyUndoBlock placeholders; heights inside it should hold valid
+			// undo blocks (including coinbase-only blocks).
+			undoStart := tc.maxHeight - (prunedUndoBlockWindow - 1)
+			for h := int32(1); h < undoStart; h++ {
+				_, _, err := prunedIdx.fetchUndoBlock(h)
+				require.Error(t, err, "expected placeholder error at height %d", h)
+			}
+			if undoStart < 1 {
+				undoStart = 1
+			}
+			for h := undoStart; h <= tc.maxHeight; h++ {
+				_, _, err := prunedIdx.fetchUndoBlock(h)
+				require.NoError(t, err, "expected real undo block at height %d", h)
+			}
+
+			// Step 3: Connect one more block via the synchronous ConnectBlock
+			// path, then disconnect backwards through the entire trailing
+			// window (both spending and coinbase-only blocks) and confirm the
+			// live accumulator matches every reference snapshot.
+			var nextSpend []*blockchain.SpendableOut
+			if len(spends) > 0 {
+				nextSpend = spends[:1]
+			}
+			_, _, err = blockchain.AddBlock(restartedChain, prev, nextSpend)
+			require.NoError(t, err)
+			require.Equal(t, tc.maxHeight+1, prunedIdx.undoState.BestHeight())
+
+			for h := tc.maxHeight + 1; h >= tc.disconnectTo; h-- {
+				blk, err := restartedChain.BlockByHeight(h)
+				require.NoError(t, err)
+				stxos, err := restartedChain.FetchSpendJournal(blk.Block)
+				require.NoError(t, err)
+
+				require.NoError(t, prunedIdx.DisconnectBlock(nil, blk.Block, stxos))
+
+				want := snaps[h-1]
+				require.Equal(t, want.numLeaves, prunedIdx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+				require.Equal(t, want.roots, prunedIdx.utreexoState.state.GetRoots(), "height %d roots", h-1)
+			}
+		})
+	}
+}
