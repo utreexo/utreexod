@@ -781,9 +781,13 @@ func (m *Manager) PruneBlocks(dbTx database.Tx, lastKeptHeight int32,
 		if height < 0 {
 			height = 0
 		}
-		var blockHash *chainhash.Hash
+
+		if height == lastKeptHeight {
+			continue
+		}
+
 		for ; height < lastKeptHeight; height++ {
-			blockHash, err = fetchHashFunc(height)
+			blockHash, err := fetchHashFunc(height)
 			if err != nil {
 				return err
 			}
@@ -795,14 +799,12 @@ func (m *Manager) PruneBlocks(dbTx database.Tx, lastKeptHeight int32,
 			}
 		}
 
-		// This is the earliest we have since the current height is the one
-		// we deleted.
-		height++
-		blockHash, err = fetchHashFunc(height)
+		// lastKeptHeight is the earliest block that is still on disk.
+		blockHash, err := fetchHashFunc(lastKeptHeight)
 		if err != nil {
 			return err
 		}
-		err = dbPutIndexerEarliest(dbTx, idxKey, blockHash, height)
+		err = dbPutIndexerEarliest(dbTx, idxKey, blockHash, lastKeptHeight)
 		if err != nil {
 			return err
 		}

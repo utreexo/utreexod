@@ -5,8 +5,11 @@
 package blockchain
 
 import (
+	"errors"
 	"fmt"
 )
+
+var ErrPruneRequiresFlush = errors.New("index flush required before pruning")
 
 // DeploymentError identifies an error that indicates a deployment ID was
 // specified that does not exist.
