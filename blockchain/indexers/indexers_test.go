@@ -2989,7 +2989,7 @@ func TestFlatUtreexoResumeCatchUpNonEmptyForest(t *testing.T) {
 			// synchronously without corrupting roots.
 			resumedIdx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, dbPath, db.Flush)
 			require.NoError(t, err)
-			_, err = blockchain.New(&blockchain.Config{
+			restartedChain, err := blockchain.New(&blockchain.Config{
 				DB:               db,
 				ChainParams:      &params,
 				TimeSource:       blockchain.NewMedianTime(),
@@ -3008,6 +3008,32 @@ func TestFlatUtreexoResumeCatchUpNonEmptyForest(t *testing.T) {
 				require.Equal(t, snaps[h].numLeaves, gotStump.NumLeaves, "height %d stored numLeaves", h)
 				require.Equal(t, snaps[h].roots, gotStump.Roots, "height %d stored roots", h)
 			}
+
+			// In pruned mode, resumed catch-up must still apply the 288-block
+			// undo window even though record mode was skipped: placeholders
+			// before undoStart, real undo blocks inside [undoStart..finalHeight],
+			// and real undo blocks again for live blocks after catch-up.
+			if pruned {
+				undoStart := finalHeight - (prunedUndoBlockWindow - 1)
+				for h := initialHeight + 1; h < undoStart; h++ {
+					_, _, err := resumedIdx.fetchUndoBlock(h)
+					require.Error(t, err, "expected placeholder undo error at height %d", h)
+				}
+				for h := undoStart; h <= finalHeight; h++ {
+					_, _, err := resumedIdx.fetchUndoBlock(h)
+					require.NoError(t, err, "expected real undo block at height %d", h)
+				}
+
+				var nextSpend []*blockchain.SpendableOut
+				if len(spends) > 0 {
+					nextSpend = spends[:1]
+				}
+				_, _, err = blockchain.AddBlock(restartedChain, prev, nextSpend)
+				require.NoError(t, err)
+				_, _, err = resumedIdx.fetchUndoBlock(finalHeight + 1)
+				require.NoError(t, err, "expected real undo block for live block after catch-up")
+			}
+			require.Zero(t, resumedIdx.catchUpUndoStartHeight)
 		})
 	}
 }
