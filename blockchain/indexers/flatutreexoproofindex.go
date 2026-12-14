@@ -709,13 +709,14 @@ func (idx *FlatUtreexoProofIndex) ConnectBlock(dbTx database.Tx, block *btcutil.
 	}
 
 	if idx.proofPipeline != nil {
-		if !idx.config.Pruned || block.Height() < idx.proofPipeline.undoStartHeight {
+		if block.Height() < idx.proofPipeline.undoStartHeight {
 			return idx.connectBlockRecord(dbTx, block, stxos)
 		}
 		// Entering the trailing prunedUndoBlockWindow blocks: drain and exit
 		// record mode so these blocks run through synchronous ConnectBlock,
-		// which writes real undo records and uses Forest.Modify (required for
-		// Forest.Undo to unwind deletions cleanly on reorgs).
+		// which uses Forest.Modify (required for Forest.Undo to unwind
+		// deletions cleanly on reorgs in both archival and pruned modes) and
+		// writes real undo records in pruned mode.
 		if err := idx.StopProofPipeline(); err != nil {
 			return err
 		}
@@ -861,7 +862,7 @@ type proofPipeline struct {
 	rawCh           chan rawBlockItem
 	errCh           chan error    // first pipeline error (capacity 1)
 	doneCh          chan struct{} // closed when preprocess() exits
-	undoStartHeight int32         // first height that stores real undo data when pruned
+	undoStartHeight int32         // first height that exits record mode for synchronous ConnectBlock
 }
 
 // pipelineBuffer controls how many blocks can queue between stages.
@@ -870,9 +871,11 @@ const pipelineBuffer = 32
 // newProofPipeline starts the background goroutines.
 func newProofPipeline(idx *FlatUtreexoProofIndex) *proofPipeline {
 	var undoStartHeight int32
-	if idx.config.Pruned && idx.chain != nil {
-		// Only the last prunedUndoBlockWindow (288) blocks need real undo data
-		// during pruned catch-up; older blocks use emptyUndoBlock placeholders.
+	if idx.chain != nil {
+		// Keep the trailing prunedUndoBlockWindow (288) blocks on the
+		// synchronous Forest.Modify path in both archival and pruned modes so
+		// Forest.Undo unwinds reorgs cleanly (and pruned mode writes real undo
+		// records). Older heights run through the record-mode pipeline.
 		undoStartHeight = idx.chain.BestSnapshot().Height - (prunedUndoBlockWindow - 1)
 	}
 	pp := &proofPipeline{
@@ -1122,6 +1125,15 @@ func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 // Call StopProofPipeline when done (e.g., after IBD) to drain pending
 // work and exit record mode.
 func (idx *FlatUtreexoProofIndex) StartProofPipeline() error {
+	// Forest.Modify (used by synchronous ConnectBlock and crash replay) leaves
+	// moved-up hashes in fully deleted subtrees that utreexo's record-mode
+	// deletion walk reads back as non-empty interior nodes. Until the utreexo
+	// library reconciles deleteSingle and record mode, only enter record mode
+	// on an empty forest and fall back to synchronous ConnectBlock when
+	// catching up an existing forest.
+	if idx.utreexoState.state.GetNumLeaves() > 0 {
+		return nil
+	}
 	if err := idx.utreexoState.state.EnterRecordMode(); err != nil {
 		return fmt.Errorf("EnterRecordMode: %w", err)
 	}

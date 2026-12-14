@@ -2705,3 +2705,279 @@ func TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip(t *testing.T) {
 	require.NoError(t, prunedIdx.undoState.Close())
 	require.NoError(t, prunedIdx.rootsState.Close())
 }
+
+// TestFlatUtreexoArchivalPipelineCatchUp verifies that catching up an archival
+// flat utreexo proof index across more than 288 blocks runs older heights
+// through the proof pipeline (storing matching roots and syncing
+// utreexoRootsState) and switches to synchronous Forest.Modify for the
+// trailing 288 blocks so reorgs immediately after catch-up unwind cleanly.
+func TestFlatUtreexoArchivalPipelineCatchUp(t *testing.T) {
+	t.Parallel()
+
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	refDir := t.TempDir()
+	refDB, err := database.Create(testDbType, refDir, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { refDB.Close() })
+	refIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, refDir, refDB.Flush)
+	require.NoError(t, err)
+	refChain, err := blockchain.New(&blockchain.Config{
+		DB:               refDB,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(refDB, []Indexer{refIdx}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = refIdx.CloseUtreexoState() })
+
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+	})
+	require.NoError(t, err)
+
+	type snap struct {
+		roots     []utreexo.Hash
+		numLeaves uint64
+	}
+	const maxHeight = int32(320)
+	snaps := make([]snap, maxHeight+1)
+	var spends []*blockchain.SpendableOut
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	for h := int32(1); h <= maxHeight; h++ {
+		var toSpend []*blockchain.SpendableOut
+		if h%2 == 1 && len(spends) > 0 {
+			toSpend = spends[:1]
+			spends = spends[1:]
+		}
+		blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+		require.NoError(t, err)
+		_, _, err = refChain.ProcessBlock(&utreexoblock.Block{Block: blk}, blockchain.BFNone)
+		require.NoError(t, err)
+
+		snaps[h] = snap{
+			roots:     slices.Clone(refIdx.utreexoState.state.GetRoots()),
+			numLeaves: refIdx.utreexoState.state.GetNumLeaves(),
+		}
+		spends = append(spends, outs...)
+		prev = blk
+	}
+	require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+
+	// Enable an archival flat index so Manager.Init catches up 1..320
+	// (1..32 pipelined, 33..320 synchronous).
+	archivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	restartedChain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{archivalIdx}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = archivalIdx.CloseUtreexoState() })
+
+	require.Equal(t, maxHeight, archivalIdx.rootsState.BestHeight())
+	require.Equal(t, maxHeight, archivalIdx.proofState.BestHeight())
+	require.Equal(t, maxHeight, archivalIdx.targetState.BestHeight())
+	require.Equal(t, maxHeight, archivalIdx.leafDataState.BestHeight())
+	require.Equal(t, maxHeight, archivalIdx.ttlState.BestHeight())
+	require.Equal(t, maxHeight, archivalIdx.undoState.BestHeight())
+
+	for h := int32(1); h <= maxHeight; h++ {
+		gotStump, err := archivalIdx.fetchRoots(h)
+		require.NoError(t, err)
+		require.Equal(t, snaps[h].numLeaves, gotStump.NumLeaves, "height %d stored numLeaves", h)
+		require.Equal(t, snaps[h].roots, gotStump.Roots, "height %d stored roots", h)
+	}
+
+	require.Equal(t, refIdx.utreexoRootsState.GetNumLeaves(),
+		archivalIdx.utreexoRootsState.GetNumLeaves())
+	require.Equal(t, refIdx.utreexoRootsState.GetRoots(),
+		archivalIdx.utreexoRootsState.GetRoots())
+	for _, h := range []int32{1, 20, maxHeight - (prunedUndoBlockWindow - 1), maxHeight} {
+		blkHash, err := restartedChain.BlockHashByHeight(h)
+		require.NoError(t, err)
+		wantMsg, err := refIdx.FetchMsgUtreexoRoot(blkHash)
+		require.NoError(t, err)
+		gotMsg, err := archivalIdx.FetchMsgUtreexoRoot(blkHash)
+		require.NoError(t, err)
+		require.Equal(t, wantMsg, gotMsg, "FetchMsgUtreexoRoot mismatch at height %d", h)
+	}
+
+	// Disconnect immediately after catch-up (before connecting any new block)
+	// across the tip blocks to verify Forest.Undo unwinds cleanly.
+	for h := maxHeight; h >= maxHeight-20; h-- {
+		blk, err := restartedChain.BlockByHeight(h)
+		require.NoError(t, err)
+		stxos, err := restartedChain.FetchSpendJournal(blk.Block)
+		require.NoError(t, err)
+
+		require.NoError(t, archivalIdx.DisconnectBlock(nil, blk.Block, stxos))
+
+		want := snaps[h-1]
+		require.Equal(t, want.numLeaves, archivalIdx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, archivalIdx.utreexoState.state.GetRoots(), "height %d roots", h-1)
+	}
+}
+
+// TestFlatUtreexoResumeCatchUpNonEmptyForest verifies that resuming catch-up on
+// an existing forest that already contains Forest.Modify-applied deletions does
+// not enter record mode (which would hash stale interior nodes) and produces
+// roots matching a synchronous reference across every caught-up height.
+func TestFlatUtreexoResumeCatchUpNonEmptyForest(t *testing.T) {
+	t.Parallel()
+
+	for _, pruned := range []bool{true, false} {
+		name := "archival"
+		if pruned {
+			name = "pruned"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			refDir := t.TempDir()
+			refDB, err := database.Create(testDbType, refDir, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { refDB.Close() })
+			refIdx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, refDir, refDB.Flush)
+			require.NoError(t, err)
+			refChain, err := blockchain.New(&blockchain.Config{
+				DB:               refDB,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(refDB, []Indexer{refIdx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = refIdx.CloseUtreexoState() })
+
+			// Step 1: Build 40 blocks synchronously with the flat index enabled
+			// so the forest contains Modify-applied deletions.
+			idx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{idx}),
+			})
+			require.NoError(t, err)
+
+			type snap struct {
+				roots     []utreexo.Hash
+				numLeaves uint64
+			}
+			const (
+				initialHeight = int32(40)
+				finalHeight   = int32(340) // > initialHeight + 288 so pipeline would otherwise run
+			)
+			snaps := make([]snap, finalHeight+1)
+			var spends []*blockchain.SpendableOut
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			for h := int32(1); h <= initialHeight; h++ {
+				var toSpend []*blockchain.SpendableOut
+				if h%2 == 1 && len(spends) > 0 {
+					toSpend = spends[:1]
+					spends = spends[1:]
+				}
+				blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+				require.NoError(t, err)
+				_, _, err = refChain.ProcessBlock(&utreexoblock.Block{Block: blk}, blockchain.BFNone)
+				require.NoError(t, err)
+
+				snaps[h] = snap{
+					roots:     slices.Clone(refIdx.utreexoState.state.GetRoots()),
+					numLeaves: refIdx.utreexoState.state.GetNumLeaves(),
+				}
+				spends = append(spends, outs...)
+				prev = blk
+			}
+			require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+			require.NoError(t, idx.CloseUtreexoState())
+			for _, ff := range []*FlatFileState{
+				&idx.targetState, &idx.proofState,
+				&idx.leafDataState, &idx.ttlState,
+				&idx.undoState, &idx.proofStatsState, &idx.rootsState,
+			} {
+				require.NoError(t, ff.Close())
+			}
+
+			// Step 2: Mine 300 more blocks without the index enabled.
+			noIdxChain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+			})
+			require.NoError(t, err)
+			for h := initialHeight + 1; h <= finalHeight; h++ {
+				var toSpend []*blockchain.SpendableOut
+				if h%2 == 1 && len(spends) > 0 {
+					toSpend = spends[:1]
+					spends = spends[1:]
+				}
+				blk, outs, err := blockchain.AddBlock(noIdxChain, prev, toSpend)
+				require.NoError(t, err)
+				_, _, err = refChain.ProcessBlock(&utreexoblock.Block{Block: blk}, blockchain.BFNone)
+				require.NoError(t, err)
+
+				snaps[h] = snap{
+					roots:     slices.Clone(refIdx.utreexoState.state.GetRoots()),
+					numLeaves: refIdx.utreexoState.state.GetNumLeaves(),
+				}
+				spends = append(spends, outs...)
+				prev = blk
+			}
+			require.NoError(t, noIdxChain.FlushUtxoCache(blockchain.FlushRequired))
+
+			// Step 3: Re-enable the index; Manager.Init must catch up 41..340
+			// synchronously without corrupting roots.
+			resumedIdx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			_, err = blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{resumedIdx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = resumedIdx.CloseUtreexoState() })
+
+			require.Equal(t, snaps[finalHeight].numLeaves, resumedIdx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, snaps[finalHeight].roots, resumedIdx.utreexoState.state.GetRoots())
+			for h := int32(1); h <= finalHeight; h++ {
+				gotStump, err := resumedIdx.fetchRoots(h)
+				require.NoError(t, err)
+				require.Equal(t, snaps[h].numLeaves, gotStump.NumLeaves, "height %d stored numLeaves", h)
+				require.Equal(t, snaps[h].roots, gotStump.Roots, "height %d stored roots", h)
+			}
+		})
+	}
+}
