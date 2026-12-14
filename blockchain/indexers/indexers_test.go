@@ -2981,3 +2981,105 @@ func TestFlatUtreexoResumeCatchUpNonEmptyForest(t *testing.T) {
 		})
 	}
 }
+
+// TestFlatUtreexoCrashReplaySkipsGenesis verifies that re-initializing a flat
+// index whose forest has no consistency hash (e.g. after a crash before the
+// first forest flush) replays heights 1..tipHeight without applying genesis
+// block 0, matching stored roots and leaf count exactly.
+func TestFlatUtreexoCrashReplaySkipsGenesis(t *testing.T) {
+	t.Parallel()
+
+	for _, pruned := range []bool{true, false} {
+		name := "archival"
+		if pruned {
+			name = "pruned"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			idx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{idx}),
+			})
+			require.NoError(t, err)
+
+			const maxHeight = int32(10)
+			var spends []*blockchain.SpendableOut
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			for h := int32(1); h <= maxHeight; h++ {
+				var toSpend []*blockchain.SpendableOut
+				if h%2 == 1 && len(spends) > 0 {
+					toSpend = spends[:1]
+					spends = spends[1:]
+				}
+				blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+				require.NoError(t, err)
+				spends = append(spends, outs...)
+				prev = blk
+			}
+
+			wantLeaves := idx.utreexoState.state.GetNumLeaves()
+			wantRoots := slices.Clone(idx.utreexoState.state.GetRoots())
+			forestPath := utreexoBasePath(idx.config)
+
+			require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+			require.NoError(t, idx.CloseUtreexoState())
+			for _, ff := range []*FlatFileState{
+				&idx.targetState, &idx.proofState,
+				&idx.leafDataState, &idx.ttlState,
+				&idx.undoState, &idx.proofStatsState, &idx.rootsState,
+			} {
+				require.NoError(t, ff.Close())
+			}
+
+			// Remove the persisted forest state so the next Init sees no
+			// consistency hash (savedHash == nil) while the DB index tip is at
+			// maxHeight, forcing initConsistentUtreexoState to replay from -1.
+			require.NoError(t, os.RemoveAll(forestPath))
+
+			replayedIdx, err := NewFlatUtreexoProofIndex(pruned, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			replayedChain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{replayedIdx}),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = replayedIdx.CloseUtreexoState() })
+
+			require.Equal(t, wantLeaves, replayedIdx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, wantRoots, replayedIdx.utreexoState.state.GetRoots())
+
+			storedStump, err := replayedIdx.fetchRoots(maxHeight)
+			require.NoError(t, err)
+			require.Equal(t, storedStump.NumLeaves, replayedIdx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, storedStump.Roots, replayedIdx.utreexoState.state.GetRoots())
+
+			// Connect and disconnect one more block to verify the replayed
+			// forest continues working cleanly.
+			blk11, _, err := blockchain.AddBlock(replayedChain, prev, spends[:1])
+			require.NoError(t, err)
+			stxos11, err := replayedChain.FetchSpendJournal(blk11)
+			require.NoError(t, err)
+			require.NoError(t, replayedIdx.DisconnectBlock(nil, blk11, stxos11))
+			require.Equal(t, wantLeaves, replayedIdx.utreexoState.state.GetNumLeaves())
+			require.Equal(t, wantRoots, replayedIdx.utreexoState.state.GetRoots())
+		})
+	}
+}

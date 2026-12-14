@@ -370,6 +370,11 @@ func (us *UtreexoState) initConsistentUtreexoState(chain *blockchain.BlockChain,
 		"take a long time...", savedHash.String(), currentHeight, tipHash.String(), tipHeight)
 
 	for h := currentHeight + 1; h <= tipHeight; h++ {
+		// Don't include genesis blocks.
+		if h == 0 {
+			continue
+		}
+
 		block, err := chain.BlockByHeight(h)
 		if err != nil {
 			return err
