@@ -343,6 +343,23 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 
 	idx.chain = chain
 
+	// Reject starting in archival mode if the archival flat files do not cover
+	// the persisted index tip (for example, if empty archival dirs were
+	// recreated on a previously pruned datadir). Check this before opening or
+	// replaying the utreexo forest so nothing is mutated on failure.
+	if !idx.config.Pruned && tipHeight > 0 &&
+		(idx.proofState.BestHeight() < tipHeight ||
+			idx.targetState.BestHeight() < tipHeight ||
+			idx.leafDataState.BestHeight() < tipHeight ||
+			idx.ttlState.BestHeight() < tipHeight) {
+		return fmt.Errorf("archival flat utreexo proof files are behind "+
+			"index tip %d (proof=%d, target=%d, leafdata=%d, ttl=%d); "+
+			"drop and rebuild the flat utreexo proof index or restart "+
+			"with pruning enabled", tipHeight,
+			idx.proofState.BestHeight(), idx.targetState.BestHeight(),
+			idx.leafDataState.BestHeight(), idx.ttlState.BestHeight())
+	}
+
 	// Init Utreexo State.
 	uState, err := InitUtreexoState(idx.config, chain, &idx.ttlState, tipHash, tipHeight)
 	if err != nil {
@@ -361,7 +378,7 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 		return err
 	}
 
-	// Nothing to do if we're not pruned.
+	// Only archival nodes keep historical proofs and TTLs.
 	if !idx.config.Pruned {
 		return idx.updateBlockTTLState(tipHeight)
 	}
@@ -375,18 +392,20 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 	_, err = os.Stat(proofPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return idx.removeRemainingArchivalFlatFiles()
 		}
 		return err
 	}
 
-	return idx.migrateArchivalToPruned(tipHeight)
+	return idx.migrateArchivalToPruned(tipHash, tipHeight)
 }
 
 // migrateArchivalToPruned converts an archival flat utreexo proof index into a
 // pruned index by building up to 288 undo blocks from the existing archival
 // proof files and then removing the archival flat files.
-func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(tipHeight int32) error {
+func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(
+	tipHash *chainhash.Hash, tipHeight int32) error {
+
 	// Always close and clear archival flatfile handles (whether opened here
 	// or previously held on an archival instance) before returning.
 	defer func() { _ = idx.closeArchivalFlatFiles() }()
@@ -397,6 +416,17 @@ func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(tipHeight int32) error
 	bestHeight := tipHeight
 	if bestHeight <= 0 {
 		return idx.removeArchivalFlatFiles()
+	}
+
+	// Refuse to migrate while the archival index tip is on an orphaned fork.
+	// Manager.Init calls indexer.Init before rolling back orphaned tips, so
+	// pairing archival fork proofs with main-chain blocks via BlockByHeight
+	// would panic or overwrite undoState with mismatched records.
+	if !idx.chain.MainChainHasBlock(tipHash) {
+		return fmt.Errorf("cannot migrate archival flat utreexo proof index "+
+			"to pruned mode while index tip %s (height %d) is not on the "+
+			"main chain; restart without pruning to roll back or drop and "+
+			"rebuild the index", tipHash, bestHeight)
 	}
 
 	// When a pruned node restarts on an archival datadir, NewFlatUtreexoProofIndex
@@ -432,6 +462,25 @@ func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(tipHeight int32) error
 		undoCount = bestHeight
 	}
 	startHeight := bestHeight - (undoCount - 1)
+
+	// If archival proof files do not cover bestHeight (for example, after an
+	// older binary crashed mid-deletion of proof_flat or recreated empty
+	// archival dirs), converge by cleaning up the leftover archival files only
+	// when undoState already holds valid undo records for the entire trailing
+	// window. Otherwise fail without deleting archival files.
+	if idx.proofState.BestHeight() < bestHeight ||
+		idx.targetState.BestHeight() < bestHeight ||
+		idx.leafDataState.BestHeight() < bestHeight {
+		if idx.hasCompleteUndoWindow(startHeight, bestHeight) {
+			return idx.removeArchivalFlatFiles()
+		}
+		return fmt.Errorf("archival flat utreexo proof files are behind "+
+			"index tip %d (proof=%d, target=%d, leafdata=%d) and undo "+
+			"window [%d..%d] is incomplete; drop and rebuild the flat "+
+			"utreexo proof index", bestHeight,
+			idx.proofState.BestHeight(), idx.targetState.BestHeight(),
+			idx.leafDataState.BestHeight(), startHeight, bestHeight)
+	}
 
 	// Reconstruct all undo records before mutating undoState so a read error
 	// cannot leave undoState truncated.
@@ -488,6 +537,52 @@ func (idx *FlatUtreexoProofIndex) migrateArchivalToPruned(tipHeight int32) error
 	return idx.removeArchivalFlatFiles()
 }
 
+// hasCompleteUndoWindow reports whether undoState already holds valid undo
+// records with matching deleted-leaf counts for every height in
+// [startHeight..bestHeight].
+func (idx *FlatUtreexoProofIndex) hasCompleteUndoWindow(
+	startHeight, bestHeight int32) bool {
+
+	if idx.undoState.BestHeight() < bestHeight {
+		return false
+	}
+	for h := startHeight; h <= bestHeight; h++ {
+		_, delHashes, err := idx.fetchUndoBlock(h)
+		if err != nil {
+			return false
+		}
+		blk, err := idx.chain.BlockByHeight(h)
+		if err != nil {
+			return false
+		}
+		inCount, _, inskip, _ := blockchain.DedupeBlock(blk.Block)
+		expectedDels := inCount - len(blk.Transactions()[0].MsgTx().TxIn) - len(inskip)
+		if len(delHashes) != expectedDels {
+			return false
+		}
+	}
+	return true
+}
+
+// archivalFlatFileNames lists the flatfile directories that exist only in
+// archival mode. flatUtreexoProofName must remain first because Init uses its
+// presence as the migration sentinel after undoState has been synced.
+var archivalFlatFileNames = []string{
+	flatUtreexoProofName,
+	flatUtreexoTargetName,
+	flatUtreexoLeafDataName,
+	flatTTLsName,
+	flatUtreexoProofStatsName,
+}
+
+// proofRemovingPath returns the temporary staging path that proof_flat is
+// atomically renamed to after undoState.Sync() so a crash mid-deletion cannot
+// leave a half-removed proof_flat directory that breaks subsequent pruned
+// starts.
+func proofRemovingPath(dataDir string) string {
+	return flatFilePath(dataDir, flatUtreexoProofName) + ".removing"
+}
+
 // closeArchivalFlatFiles closes and clears all archival flatfile handles
 // (whether opened during migration or previously held on an archival instance).
 func (idx *FlatUtreexoProofIndex) closeArchivalFlatFiles() error {
@@ -503,26 +598,65 @@ func (idx *FlatUtreexoProofIndex) closeArchivalFlatFiles() error {
 	return errors.Join(errs...)
 }
 
-// removeArchivalFlatFiles closes archival file descriptors and deletes the
-// archival proof, target, leaf data, TTL, and proof stat flat files.
+// removeArchivalFlatFiles closes archival file descriptors, atomically moves
+// proof_flat to a staging removal path, and deletes the staged directory and
+// remaining archival proof, target, leaf data, TTL, and proof stat flat files.
 func (idx *FlatUtreexoProofIndex) removeArchivalFlatFiles() error {
-	// Close archival file descriptors before removing their directories.
+	// Close archival file descriptors before renaming or removing their directories.
 	if err := idx.closeArchivalFlatFiles(); err != nil {
 		return err
 	}
 
-	// Remove all archival proof/TTL files as we don't serve proofs as a
-	// pruned bridge node. Delete proof_flat first because Init uses its
-	// presence as the migration sentinel after undoState has been synced.
-	archivalNames := []string{
-		flatUtreexoProofName,
-		flatUtreexoTargetName,
-		flatUtreexoLeafDataName,
-		flatTTLsName,
-		flatUtreexoProofStatsName,
+	// Atomically move proof_flat out of the sentinel path first so a crash
+	// during recursive deletion cannot leave a partial proof_flat directory
+	// that would re-trigger migration on the next pruned start.
+	proofPath := flatFilePath(idx.config.DataDir, flatUtreexoProofName)
+	removingPath := proofRemovingPath(idx.config.DataDir)
+	if err := os.RemoveAll(removingPath); err != nil {
+		return err
 	}
-	for _, name := range archivalNames {
+	if err := os.Rename(proofPath, removingPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if dir, err := os.Open(idx.config.DataDir); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+
+	if err := deleteFlatFile(removingPath); err != nil {
+		return err
+	}
+	for _, name := range archivalFlatFileNames[1:] {
 		if err := deleteFlatFile(flatFilePath(idx.config.DataDir, name)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// removeRemainingArchivalFlatFiles sweeps any pending proof_flat.removing
+// directory or leftover archival-only flatfile directories if a previous
+// archival-to-pruned migration crashed after moving proof_flat out of the
+// sentinel path.
+func (idx *FlatUtreexoProofIndex) removeRemainingArchivalFlatFiles() error {
+	paths := make([]string, 0, len(archivalFlatFileNames))
+	paths = append(paths, proofRemovingPath(idx.config.DataDir))
+	for _, name := range archivalFlatFileNames[1:] {
+		paths = append(paths, flatFilePath(idx.config.DataDir, name))
+	}
+	for _, path := range paths {
+		_, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if err := idx.closeArchivalFlatFiles(); err != nil {
+			return err
+		}
+		if err := deleteFlatFile(path); err != nil {
 			return err
 		}
 	}
@@ -2040,8 +2174,43 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 		},
 	}
 
+	// Init the undo and roots states first so archival starts can check
+	// whether this datadir already holds pruned history before creating any
+	// empty archival flatfile directories.
+	undoState, err := loadFlatFileState(dataDir, flatUtreexoUndoName)
+	if err != nil {
+		return nil, err
+	}
+	idx.undoState = *undoState
+
+	rootsState, err := loadFlatFileState(dataDir, flatUtreexoRootsName)
+	if err != nil {
+		_ = idx.undoState.Close()
+		return nil, err
+	}
+	idx.rootsState = *rootsState
+
 	// Init the utreexo proof state if the node isn't pruned.
 	if !idx.config.Pruned {
+		// Refuse to recreate empty archival directories on top of a datadir
+		// that already has indexed roots but no proof_flat directory (for
+		// example, a migrated or always-pruned index accidentally restarted
+		// with --prune=0).
+		if idx.rootsState.BestHeight() > 0 {
+			proofPath := flatFilePath(dataDir, flatUtreexoProofName)
+			if _, err := os.Stat(proofPath); err != nil {
+				_ = idx.undoState.Close()
+				_ = idx.rootsState.Close()
+				if os.IsNotExist(err) {
+					return nil, fmt.Errorf("cannot open pruned flat utreexo "+
+						"proof index at height %d in archival mode without %s; "+
+						"restart with pruning enabled or drop and rebuild the index",
+						idx.rootsState.BestHeight(), flatUtreexoProofName)
+				}
+				return nil, err
+			}
+		}
+
 		targetState, err := loadFlatFileState(dataDir, flatUtreexoTargetName)
 		if err != nil {
 			return nil, err
@@ -2078,19 +2247,6 @@ func NewFlatUtreexoProofIndex(pruned bool, chainParams *chaincfg.Params,
 		}
 	}
 
-	// Init the undo block state.
-	undoState, err := loadFlatFileState(dataDir, flatUtreexoUndoName)
-	if err != nil {
-		return nil, err
-	}
-	idx.undoState = *undoState
-
-	rootsState, err := loadFlatFileState(dataDir, flatUtreexoRootsName)
-	if err != nil {
-		return nil, err
-	}
-	idx.rootsState = *rootsState
-
 	return idx, nil
 }
 
@@ -2110,6 +2266,11 @@ func DropFlatUtreexoProofIndex(db database.DB, dataDir string, interrupt <-chan 
 
 	proofPath := flatFilePath(dataDir, flatUtreexoProofName)
 	err = deleteFlatFile(proofPath)
+	if err != nil {
+		return err
+	}
+
+	err = deleteFlatFile(proofRemovingPath(dataDir))
 	if err != nil {
 		return err
 	}

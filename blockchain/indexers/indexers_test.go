@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -2316,4 +2317,391 @@ func TestFlatUtreexoPrunedPipelineCatchUp(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFlatUtreexoArchivalToPrunedDeletionRecovery verifies recovery when a
+// crash interrupts archival-to-pruned migration after undoState has been
+// rewritten and synced (staged proof_flat.removing + leftover archival dirs,
+// or a partially deleted proof_flat from an older binary), and confirms that an
+// incomplete proof_flat does not silently delete archival files when undoState
+// has not yet been migrated.
+func TestFlatUtreexoArchivalToPrunedDeletionRecovery(t *testing.T) {
+	t.Parallel()
+
+	type recoveryMode int
+	const (
+		modeRemovingDirAndLeftovers recoveryMode = iota
+		modePartialMissingOffset
+		modePartialMissingData
+		modePartialEmptyDir
+		modeIncompleteWithoutUndo
+	)
+
+	cases := []struct {
+		name      string
+		mode      recoveryMode
+		expectErr bool
+	}{
+		{name: "removing_dir_and_leftover_dirs", mode: modeRemovingDirAndLeftovers},
+		{name: "partial_proof_missing_offset", mode: modePartialMissingOffset},
+		{name: "partial_proof_missing_data", mode: modePartialMissingData},
+		{name: "partial_proof_empty_dir", mode: modePartialEmptyDir},
+		{name: "incomplete_proof_without_migrated_undo", mode: modeIncompleteWithoutUndo, expectErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			params := regtestParams()
+			dbPath := t.TempDir()
+			db, err := database.Create(testDbType, dbPath, blockDataNet)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+
+			archivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{archivalIdx}),
+			})
+			require.NoError(t, err)
+
+			type snap struct {
+				roots     []utreexo.Hash
+				numLeaves uint64
+			}
+			const maxHeight = int32(10)
+			snaps := make([]snap, maxHeight+1)
+			var spends []*blockchain.SpendableOut
+			prev := btcutil.NewBlock(params.GenesisBlock)
+			prev.SetHeight(0)
+			for h := int32(1); h <= maxHeight; h++ {
+				var toSpend []*blockchain.SpendableOut
+				if h%2 == 1 && len(spends) > 0 {
+					toSpend = spends[:1]
+					spends = spends[1:]
+				}
+				blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+				require.NoError(t, err)
+				spends = append(spends, outs...)
+				prev = blk
+
+				snaps[h] = snap{
+					roots:     slices.Clone(archivalIdx.utreexoState.state.GetRoots()),
+					numLeaves: archivalIdx.utreexoState.state.GetNumLeaves(),
+				}
+			}
+
+			// For post-sync deletion interruption modes, rewrite and sync
+			// undoState just as migrateArchivalToPruned does right before
+			// removeArchivalFlatFiles().
+			if tc.mode != modeIncompleteWithoutUndo {
+				for h := maxHeight; h >= 1; h-- {
+					require.NoError(t, archivalIdx.undoState.DisconnectBlock(h))
+				}
+				for h := int32(1); h <= maxHeight; h++ {
+					ud, err := archivalIdx.fetchUtreexoProof(h)
+					require.NoError(t, err)
+					blk, err := chain.BlockByHeight(h)
+					require.NoError(t, err)
+					delHashes, err := chain.ReconstructUData(ud, *blk.Hash())
+					require.NoError(t, err)
+					require.NoError(t, archivalIdx.storeUndoBlock(h, &ud.AccProof, delHashes))
+				}
+				require.NoError(t, archivalIdx.undoState.Sync())
+			}
+
+			require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+			require.NoError(t, archivalIdx.CloseUtreexoState())
+			for _, ff := range []*FlatFileState{
+				&archivalIdx.targetState, &archivalIdx.proofState,
+				&archivalIdx.leafDataState, &archivalIdx.ttlState,
+				&archivalIdx.undoState, &archivalIdx.proofStatsState, &archivalIdx.rootsState,
+			} {
+				require.NoError(t, ff.Close())
+			}
+
+			proofDir := flatFilePath(dbPath, flatUtreexoProofName)
+			switch tc.mode {
+			case modeRemovingDirAndLeftovers:
+				require.NoError(t, os.Rename(proofDir, proofRemovingPath(dbPath)))
+			case modePartialMissingOffset:
+				require.NoError(t, os.Remove(filepath.Join(proofDir, offsetFileName)))
+			case modePartialMissingData:
+				require.NoError(t, os.Remove(filepath.Join(proofDir, flatUtreexoProofName+dataFileSuffix)))
+			case modePartialEmptyDir, modeIncompleteWithoutUndo:
+				require.NoError(t, os.Remove(filepath.Join(proofDir, offsetFileName)))
+				require.NoError(t, os.Remove(filepath.Join(proofDir, flatUtreexoProofName+dataFileSuffix)))
+			}
+
+			prunedIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+			require.NoError(t, err)
+			restartedChain, err := blockchain.New(&blockchain.Config{
+				DB:               db,
+				ChainParams:      &params,
+				TimeSource:       blockchain.NewMedianTime(),
+				SigCache:         txscript.NewSigCache(1000),
+				UtxoCacheMaxSize: 10 * 1024 * 1024,
+				IndexManager:     NewManager(db, []Indexer{prunedIdx}),
+			})
+			if tc.expectErr {
+				require.Error(t, err)
+				// Archival directories must not have been deleted on failure.
+				_, statErr := os.Stat(flatFilePath(dbPath, flatUtreexoTargetName))
+				require.NoError(t, statErr)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = prunedIdx.CloseUtreexoState() })
+
+			// Both the staged proof_flat.removing dir and every archival-only dir must be gone.
+			_, statErr := os.Stat(proofRemovingPath(dbPath))
+			require.True(t, os.IsNotExist(statErr), "expected staged proof_flat.removing dir to be deleted")
+			for _, name := range archivalFlatFileNames {
+				_, statErr := os.Stat(flatFilePath(dbPath, name))
+				require.True(t, os.IsNotExist(statErr), "expected %s to be deleted", name)
+			}
+
+			// Connecting a new block and disconnecting through the migrated
+			// window must succeed and match the live accumulator snapshots.
+			_, _, err = blockchain.AddBlock(restartedChain, prev, spends[:1])
+			require.NoError(t, err)
+			for h := maxHeight + 1; h >= 2; h-- {
+				blk, err := restartedChain.BlockByHeight(h)
+				require.NoError(t, err)
+				stxos, err := restartedChain.FetchSpendJournal(blk.Block)
+				require.NoError(t, err)
+				require.NoError(t, prunedIdx.DisconnectBlock(nil, blk.Block, stxos))
+
+				want := snaps[h-1]
+				require.Equal(t, want.numLeaves, prunedIdx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+				require.Equal(t, want.roots, prunedIdx.utreexoState.state.GetRoots(), "height %d roots", h-1)
+			}
+		})
+	}
+}
+
+// TestFlatUtreexoArchivalRestartAfterPrunedMigration verifies that restarting
+// a migrated pruned datadir with archival mode (--prune=0) is rejected before
+// recreating empty archival dirs or corrupting the forest, and that a
+// subsequent pruned restart still succeeds (including when empty archival dirs
+// already exist on disk from an older binary).
+func TestFlatUtreexoArchivalRestartAfterPrunedMigration(t *testing.T) {
+	t.Parallel()
+
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	// Step 1: Build an archival index and migrate it cleanly to pruned mode.
+	archivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{archivalIdx}),
+	})
+	require.NoError(t, err)
+
+	var spends []*blockchain.SpendableOut
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	const maxHeight = int32(6)
+	for h := int32(1); h <= maxHeight; h++ {
+		var toSpend []*blockchain.SpendableOut
+		if h%2 == 1 && len(spends) > 0 {
+			toSpend = spends[:1]
+			spends = spends[1:]
+		}
+		blk, outs, err := blockchain.AddBlock(chain, prev, toSpend)
+		require.NoError(t, err)
+		spends = append(spends, outs...)
+		prev = blk
+	}
+	require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+	require.NoError(t, archivalIdx.CloseUtreexoState())
+	for _, ff := range []*FlatFileState{
+		&archivalIdx.targetState, &archivalIdx.proofState,
+		&archivalIdx.leafDataState, &archivalIdx.ttlState,
+		&archivalIdx.undoState, &archivalIdx.proofStatsState, &archivalIdx.rootsState,
+	} {
+		require.NoError(t, ff.Close())
+	}
+
+	// Complete the archival-to-pruned migration and shut down cleanly.
+	prunedIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	migratedChain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{prunedIdx}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, migratedChain.FlushUtxoCache(blockchain.FlushRequired))
+	require.NoError(t, prunedIdx.CloseUtreexoState())
+	require.NoError(t, prunedIdx.undoState.Close())
+	require.NoError(t, prunedIdx.rootsState.Close())
+
+	// Step 2: Attempting to open the migrated datadir in archival mode must
+	// fail without creating any archival directories.
+	_, err = NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.Error(t, err)
+	for _, name := range archivalFlatFileNames {
+		_, statErr := os.Stat(flatFilePath(dbPath, name))
+		require.True(t, os.IsNotExist(statErr), "expected %s not to be recreated", name)
+	}
+
+	// Step 3: Even if empty archival dirs already exist on disk (e.g. from an
+	// older binary's accidental --prune=0 start), Init in archival mode must
+	// reject them before opening or mutating the forest.
+	for _, name := range archivalFlatFileNames {
+		ff, err := loadFlatFileState(dbPath, name)
+		require.NoError(t, err)
+		require.NoError(t, ff.Close())
+	}
+	badArchivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	_, err = blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{badArchivalIdx}),
+	})
+	require.Error(t, err)
+	require.Nil(t, badArchivalIdx.utreexoState)
+	require.NoError(t, badArchivalIdx.closeArchivalFlatFiles())
+	require.NoError(t, badArchivalIdx.undoState.Close())
+	require.NoError(t, badArchivalIdx.rootsState.Close())
+
+	// Step 4: Restarting in pruned mode must recover cleanly, remove the empty
+	// archival dirs, and continue connecting blocks.
+	recoveredIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	recoveredChain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{recoveredIdx}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = recoveredIdx.CloseUtreexoState() })
+
+	for _, name := range archivalFlatFileNames {
+		_, statErr := os.Stat(flatFilePath(dbPath, name))
+		require.True(t, os.IsNotExist(statErr), "expected %s to be removed on pruned recovery", name)
+	}
+	_, _, err = blockchain.AddBlock(recoveredChain, prev, spends[:1])
+	require.NoError(t, err)
+	require.Equal(t, maxHeight+1, recoveredIdx.undoState.BestHeight())
+}
+
+// TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip verifies that attempting
+// to migrate an archival flat index to pruned mode while its persisted tip is
+// on an orphaned fork fails with an error instead of panicking or writing
+// mismatched undo records and deleting archival proof files.
+func TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip(t *testing.T) {
+	t.Parallel()
+
+	params := regtestParams()
+	dbPath := t.TempDir()
+	db, err := database.Create(testDbType, dbPath, blockDataNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+
+	archivalIdx, err := NewFlatUtreexoProofIndex(false, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{archivalIdx}),
+	})
+	require.NoError(t, err)
+
+	// Build 4 common blocks plus a 2-block branch A (coinbase-only at height 6A).
+	var commonSpends []*blockchain.SpendableOut
+	prev := btcutil.NewBlock(params.GenesisBlock)
+	prev.SetHeight(0)
+	for h := int32(1); h <= 4; h++ {
+		blk, outs, err := blockchain.AddBlock(chain, prev, nil)
+		require.NoError(t, err)
+		commonSpends = append(commonSpends, outs...)
+		prev = blk
+	}
+	commonTip := prev
+	forkA1, _, err := blockchain.AddBlock(chain, commonTip, nil)
+	require.NoError(t, err)
+	_, _, err = blockchain.AddBlock(chain, forkA1, nil)
+	require.NoError(t, err)
+
+	// Shut down the archival index at tip 6A.
+	require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+	require.NoError(t, archivalIdx.CloseUtreexoState())
+	for _, ff := range []*FlatFileState{
+		&archivalIdx.targetState, &archivalIdx.proofState,
+		&archivalIdx.leafDataState, &archivalIdx.ttlState,
+		&archivalIdx.undoState, &archivalIdx.proofStatsState, &archivalIdx.rootsState,
+	} {
+		require.NoError(t, ff.Close())
+	}
+
+	// Reopen without the index, invalidate branch A, and mine a longer branch B
+	// whose height 5B/6B spend outputs (more inputs than 5A/6A, which would
+	// previously panic in ReconstructUData during migration).
+	noIdxChain, err := blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+	})
+	require.NoError(t, err)
+	require.NoError(t, noIdxChain.InvalidateBlock(forkA1.Hash()))
+	forkB := commonTip
+	for i := 0; i < 3; i++ {
+		blk, _, err := blockchain.AddBlock(noIdxChain, forkB, commonSpends[i:i+1])
+		require.NoError(t, err)
+		forkB = blk
+	}
+	require.NoError(t, noIdxChain.FlushUtxoCache(blockchain.FlushRequired))
+
+	// Restarting in pruned mode must return an error without panicking and
+	// without deleting archival proof files.
+	prunedIdx, err := NewFlatUtreexoProofIndex(true, &params, 50*1024*1024, dbPath, db.Flush)
+	require.NoError(t, err)
+	_, err = blockchain.New(&blockchain.Config{
+		DB:               db,
+		ChainParams:      &params,
+		TimeSource:       blockchain.NewMedianTime(),
+		SigCache:         txscript.NewSigCache(1000),
+		UtxoCacheMaxSize: 10 * 1024 * 1024,
+		IndexManager:     NewManager(db, []Indexer{prunedIdx}),
+	})
+	require.Error(t, err)
+	_, statErr := os.Stat(flatFilePath(dbPath, flatUtreexoProofName))
+	require.NoError(t, statErr, "archival proof_flat must not be deleted when migration fails")
+	require.Equal(t, int32(6), prunedIdx.undoState.BestHeight())
+	_, _, undoErr := prunedIdx.fetchUndoBlock(6)
+	require.Error(t, undoErr, "archival undo placeholders must remain untouched when migration fails")
+	require.NoError(t, prunedIdx.undoState.Close())
+	require.NoError(t, prunedIdx.rootsState.Close())
 }
