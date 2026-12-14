@@ -1656,6 +1656,17 @@ func TestCatchupPreservesUtreexoConsistencyHash(t *testing.T) {
 	})
 }
 
+// flatForestTestSem bounds the number of concurrent FlatUtreexoProofIndex
+// tests running in parallel. Each utreexo.Forest mmaps multi-terabyte sparse
+// virtual regions (WAL + forest data), so unbounded t.Parallel() fan-out on
+// high-core hosts can exhaust the 47-bit user virtual address space.
+var flatForestTestSem = make(chan struct{}, 4)
+
+func acquireFlatForestSlot(t *testing.T) {
+	t.Helper()
+	flatForestTestSem <- struct{}{}
+	t.Cleanup(func() { <-flatForestTestSem })
+}
 
 // TestFlatUtreexoPrunedDisconnectEmptyBlock verifies that a pruned flat utreexo
 // proof index disconnects coinbase-only (zero-spend) blocks without panicking,
@@ -1663,6 +1674,7 @@ func TestCatchupPreservesUtreexoConsistencyHash(t *testing.T) {
 // records on spending blocks before mutating the forest.
 func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	params := regtestParams()
 	dbPath := t.TempDir()
@@ -1688,7 +1700,7 @@ func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
 	// restores the exact prior state. snaps[h-1] holds the snapshot at
 	// height h.
 	type snap struct {
-		roots     []*chainhash.Hash
+		roots     []utreexo.Hash
 		numLeaves uint64
 	}
 	var snaps []snap
@@ -1709,9 +1721,10 @@ func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
 		spends = append(spends, outs...)
 		prev = blk
 
-		roots, numLeaves, err := idx.FetchUtreexoState(h)
-		require.NoError(t, err)
-		snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+		snaps = append(snaps, snap{
+			roots:     slices.Clone(idx.utreexoState.state.GetRoots()),
+			numLeaves: idx.utreexoState.state.GetNumLeaves(),
+		})
 	}
 
 	// Disconnect heights 4 (empty), 3 (spending), and 2 (empty).
@@ -1723,11 +1736,9 @@ func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
 
 		require.NoError(t, idx.DisconnectBlock(nil, blk.Block, stxos))
 
-		gotRoots, gotLeaves, err := idx.FetchUtreexoState(h - 1)
-		require.NoError(t, err)
 		want := snaps[h-2]
-		require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
-		require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+		require.Equal(t, want.numLeaves, idx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, idx.utreexoState.state.GetRoots(), "height %d roots", h-1)
 	}
 }
 
@@ -1737,6 +1748,7 @@ func TestFlatUtreexoPrunedDisconnectEmptyBlock(t *testing.T) {
 // accumulator untouched.
 func TestFlatUtreexoPrunedRejectsPlaceholderUndo(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	legacySentinel, err := serializeUndoBlock(&utreexo.Proof{}, nil)
 	require.NoError(t, err)
@@ -1815,6 +1827,7 @@ func TestFlatUtreexoPrunedRejectsPlaceholderUndo(t *testing.T) {
 //     the accumulator matches each pre-migration snapshot.
 func TestFlatUtreexoArchivalToPrunedRestart(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	// Create isolated regtest params (with CoinbaseMaturity=1) and a temporary
 	// database directory so the test writes its own flat files and can run in
@@ -1846,7 +1859,7 @@ func TestFlatUtreexoArchivalToPrunedRestart(t *testing.T) {
 	// so migration is exercised on both empty and non-empty proofs. Capture the
 	// accumulator roots and leaf count after each block for later comparison.
 	type snap struct {
-		roots     []*chainhash.Hash
+		roots     []utreexo.Hash
 		numLeaves uint64
 	}
 	var snaps []snap
@@ -1867,10 +1880,11 @@ func TestFlatUtreexoArchivalToPrunedRestart(t *testing.T) {
 		spends = append(spends, outs...)
 		prev = blk
 
-		// Record the utreexo state at height h (stored at snaps[h-1]).
-		roots, numLeaves, err := archivalIdx.FetchUtreexoState(h)
-		require.NoError(t, err)
-		snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+		// Record the live utreexo state at height h (stored at snaps[h-1]).
+		snaps = append(snaps, snap{
+			roots:     slices.Clone(archivalIdx.utreexoState.state.GetRoots()),
+			numLeaves: archivalIdx.utreexoState.state.GetNumLeaves(),
+		})
 	}
 
 	// Step 2: Simulate a clean shutdown of the archival node by flushing the
@@ -1933,14 +1947,12 @@ func TestFlatUtreexoArchivalToPrunedRestart(t *testing.T) {
 
 		require.NoError(t, prunedIdx.DisconnectBlock(nil, blk.Block, stxos))
 
-		// Verify the accumulator state at height h-1 matches the snapshot
+		// Verify the live accumulator state at height h-1 matches the snapshot
 		// recorded in Step 1 (snaps is 0-indexed starting at height 1, so
 		// height h-1 is stored at snaps[h-2]).
-		gotRoots, gotLeaves, err := prunedIdx.FetchUtreexoState(h - 1)
-		require.NoError(t, err)
 		want := snaps[h-2]
-		require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
-		require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+		require.Equal(t, want.numLeaves, prunedIdx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+		require.Equal(t, want.roots, prunedIdx.utreexoState.state.GetRoots(), "height %d roots", h-1)
 	}
 }
 
@@ -1989,6 +2001,7 @@ func TestFlatUtreexoArchivalToPrunedInterruptedRecovery(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			acquireFlatForestSlot(t)
 
 			params := regtestParams()
 			dbPath := t.TempDir()
@@ -2009,7 +2022,7 @@ func TestFlatUtreexoArchivalToPrunedInterruptedRecovery(t *testing.T) {
 			require.NoError(t, err)
 
 			type snap struct {
-				roots     []*chainhash.Hash
+				roots     []utreexo.Hash
 				numLeaves uint64
 			}
 			snaps := make([]snap, 0, tc.maxHeight+1)
@@ -2027,9 +2040,10 @@ func TestFlatUtreexoArchivalToPrunedInterruptedRecovery(t *testing.T) {
 				spends = append(spends, outs...)
 				prev = blk
 
-				roots, numLeaves, err := archivalIdx.FetchUtreexoState(h)
-				require.NoError(t, err)
-				snaps = append(snaps, snap{roots: roots, numLeaves: numLeaves})
+				snaps = append(snaps, snap{
+					roots:     slices.Clone(archivalIdx.utreexoState.state.GetRoots()),
+					numLeaves: archivalIdx.utreexoState.state.GetNumLeaves(),
+				})
 			}
 
 			// Simulate an interrupted migration by truncating undoState (and
@@ -2112,11 +2126,9 @@ func TestFlatUtreexoArchivalToPrunedInterruptedRecovery(t *testing.T) {
 
 				require.NoError(t, prunedIdx.DisconnectBlock(nil, blk.Block, stxos))
 
-				gotRoots, gotLeaves, err := prunedIdx.FetchUtreexoState(h - 1)
-				require.NoError(t, err)
 				want := snaps[h-2]
-				require.Equal(t, want.numLeaves, gotLeaves, "height %d numLeaves", h-1)
-				require.Equal(t, want.roots, gotRoots, "height %d roots", h-1)
+				require.Equal(t, want.numLeaves, prunedIdx.utreexoState.state.GetNumLeaves(), "height %d numLeaves", h-1)
+				require.Equal(t, want.roots, prunedIdx.utreexoState.state.GetRoots(), "height %d roots", h-1)
 			}
 		})
 	}
@@ -2151,6 +2163,7 @@ func TestFlatUtreexoPrunedPipelineCatchUp(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			acquireFlatForestSlot(t)
 
 			params := regtestParams()
 			dbPath := t.TempDir()
@@ -2352,6 +2365,7 @@ func TestFlatUtreexoArchivalToPrunedDeletionRecovery(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			acquireFlatForestSlot(t)
 
 			params := regtestParams()
 			dbPath := t.TempDir()
@@ -2454,6 +2468,13 @@ func TestFlatUtreexoArchivalToPrunedDeletionRecovery(t *testing.T) {
 				// Archival directories must not have been deleted on failure.
 				_, statErr := os.Stat(flatFilePath(dbPath, flatUtreexoTargetName))
 				require.NoError(t, statErr)
+				if prunedIdx.utreexoState != nil {
+					if savedHash, hErr := prunedIdx.utreexoState.state.ReadConsistencyHash(); hErr == nil {
+						_ = prunedIdx.utreexoState.state.Close(savedHash)
+					}
+				}
+				_ = prunedIdx.undoState.Close()
+				_ = prunedIdx.rootsState.Close()
 				return
 			}
 			require.NoError(t, err)
@@ -2493,6 +2514,7 @@ func TestFlatUtreexoArchivalToPrunedDeletionRecovery(t *testing.T) {
 // already exist on disk from an older binary).
 func TestFlatUtreexoArchivalRestartAfterPrunedMigration(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	params := regtestParams()
 	dbPath := t.TempDir()
@@ -2618,6 +2640,7 @@ func TestFlatUtreexoArchivalRestartAfterPrunedMigration(t *testing.T) {
 // mismatched undo records and deleting archival proof files.
 func TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	params := regtestParams()
 	dbPath := t.TempDir()
@@ -2702,6 +2725,11 @@ func TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip(t *testing.T) {
 	require.Equal(t, int32(6), prunedIdx.undoState.BestHeight())
 	_, _, undoErr := prunedIdx.fetchUndoBlock(6)
 	require.Error(t, undoErr, "archival undo placeholders must remain untouched when migration fails")
+	if prunedIdx.utreexoState != nil {
+		if savedHash, hErr := prunedIdx.utreexoState.state.ReadConsistencyHash(); hErr == nil {
+			_ = prunedIdx.utreexoState.state.Close(savedHash)
+		}
+	}
 	require.NoError(t, prunedIdx.undoState.Close())
 	require.NoError(t, prunedIdx.rootsState.Close())
 }
@@ -2713,6 +2741,7 @@ func TestFlatUtreexoArchivalToPrunedRejectsOrphanedTip(t *testing.T) {
 // trailing 288 blocks so reorgs immediately after catch-up unwind cleanly.
 func TestFlatUtreexoArchivalPipelineCatchUp(t *testing.T) {
 	t.Parallel()
+	acquireFlatForestSlot(t)
 
 	params := regtestParams()
 	dbPath := t.TempDir()
@@ -2848,6 +2877,7 @@ func TestFlatUtreexoResumeCatchUpNonEmptyForest(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			acquireFlatForestSlot(t)
 
 			params := regtestParams()
 			dbPath := t.TempDir()
@@ -2996,6 +3026,7 @@ func TestFlatUtreexoCrashReplaySkipsGenesis(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			acquireFlatForestSlot(t)
 
 			params := regtestParams()
 			dbPath := t.TempDir()
