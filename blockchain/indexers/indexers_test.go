@@ -2252,6 +2252,28 @@ func TestFlatUtreexoPrunedPipelineCatchUp(t *testing.T) {
 				require.Equal(t, snaps[h].roots, gotStump.Roots, "height %d stored roots", h)
 			}
 
+			// The in-memory utreexoRootsState accumulator must also match the
+			// synchronous reference right after catch-up (before any
+			// DisconnectBlock rebuilds it), and FetchMsgUtreexoRoot must serve
+			// matching targets and proofs for both pipelined and tail heights.
+			require.Equal(t, refIdx.utreexoRootsState.GetNumLeaves(),
+				prunedIdx.utreexoRootsState.GetNumLeaves())
+			require.Equal(t, refIdx.utreexoRootsState.GetRoots(),
+				prunedIdx.utreexoRootsState.GetRoots())
+			checkRootHeights := []int32{1, tc.maxHeight}
+			if tc.maxHeight > prunedUndoBlockWindow {
+				checkRootHeights = append(checkRootHeights, 50, tc.maxHeight-(prunedUndoBlockWindow-1))
+			}
+			for _, h := range checkRootHeights {
+				blkHash, err := restartedChain.BlockHashByHeight(h)
+				require.NoError(t, err)
+				wantMsg, err := refIdx.FetchMsgUtreexoRoot(blkHash)
+				require.NoError(t, err)
+				gotMsg, err := prunedIdx.FetchMsgUtreexoRoot(blkHash)
+				require.NoError(t, err)
+				require.Equal(t, wantMsg, gotMsg, "FetchMsgUtreexoRoot mismatch at height %d", h)
+			}
+
 			// Heights before the trailing 288-block undo window should hold
 			// emptyUndoBlock placeholders; heights inside it should hold valid
 			// undo blocks (including coinbase-only blocks).

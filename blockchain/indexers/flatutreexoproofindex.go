@@ -267,15 +267,11 @@ func (idx *FlatUtreexoProofIndex) initUtreexoRootsState() error {
 		if err != nil {
 			return err
 		}
-		bytes, err := blockchain.SerializeUtreexoRoots(stump.NumLeaves, stump.Roots)
+		serialized, err := blockchain.SerializeUtreexoRoots(stump.NumLeaves, stump.Roots)
 		if err != nil {
 			return err
 		}
-		rootHash := sha256.Sum256(bytes)
-
-		err = idx.utreexoRootsState.Modify(
-			[]utreexo.Leaf{{Hash: rootHash}}, nil, utreexo.Proof{})
-		if err != nil {
+		if err := idx.appendRootsState(serialized); err != nil {
 			return err
 		}
 	}
@@ -938,6 +934,9 @@ func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 	}
 	if err := idx.rootsState.StoreData(item.height, serialized); err != nil {
 		return fmt.Errorf("store roots at height %d: %w", item.height, err)
+	}
+	if err := idx.appendRootsState(serialized); err != nil {
+		return fmt.Errorf("update roots state at height %d: %w", item.height, err)
 	}
 
 	// Pruned catch-up only uses the pipeline for blocks outside the trailing
@@ -1864,6 +1863,13 @@ func (idx *FlatUtreexoProofIndex) VerifyAccProof(toProve []utreexo.Hash,
 	return idx.utreexoState.state.Verify(toProve, *proof, false)
 }
 
+// appendRootsState hashes serialized utreexo roots and appends the commitment
+// leaf to the in-memory utreexoRootsState accumulator.
+func (idx *FlatUtreexoProofIndex) appendRootsState(serialized []byte) error {
+	rootHash := sha256.Sum256(serialized)
+	return idx.utreexoRootsState.Modify([]utreexo.Leaf{{Hash: rootHash}}, nil, utreexo.Proof{})
+}
+
 // updateRootsState updates the roots accumulator state from the roots of the current accumulator.
 func (idx *FlatUtreexoProofIndex) updateRootsState() error {
 	idx.mtx.Lock()
@@ -1871,13 +1877,12 @@ func (idx *FlatUtreexoProofIndex) updateRootsState() error {
 	roots := idx.utreexoState.state.GetRoots()
 	idx.mtx.Unlock()
 
-	bytes, err := blockchain.SerializeUtreexoRoots(numLeaves, roots)
+	serialized, err := blockchain.SerializeUtreexoRoots(numLeaves, roots)
 	if err != nil {
 		return err
 	}
 
-	rootHash := sha256.Sum256(bytes)
-	return idx.utreexoRootsState.Modify([]utreexo.Leaf{{Hash: rootHash}}, nil, utreexo.Proof{})
+	return idx.appendRootsState(serialized)
 }
 
 // updateBlockTTLState updates the latest ttls that have have became final.
