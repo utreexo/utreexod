@@ -205,12 +205,11 @@ func (idx *FlatUtreexoProofIndex) Flush(bestHash *chainhash.Hash, mode blockchai
 		// not cover independent database flushes or make the files transactional.
 		states := []*FlatFileState{
 			&idx.undoState,
-			&idx.proofStatsState,
 			&idx.rootsState,
 		}
 		if !idx.config.Pruned {
 			states = append(states, &idx.targetState, &idx.proofState,
-				&idx.leafDataState, &idx.ttlState)
+				&idx.leafDataState, &idx.ttlState, &idx.proofStatsState)
 		}
 		for _, state := range states {
 			if err := state.Sync(); err != nil {
@@ -371,6 +370,11 @@ func (us *UtreexoState) initConsistentUtreexoState(chain *blockchain.BlockChain,
 		"take a long time...", savedHash.String(), currentHeight, tipHash.String(), tipHeight)
 
 	for h := currentHeight + 1; h <= tipHeight; h++ {
+		// Don't include genesis blocks.
+		if h == 0 {
+			continue
+		}
+
 		block, err := chain.BlockByHeight(h)
 		if err != nil {
 			return err

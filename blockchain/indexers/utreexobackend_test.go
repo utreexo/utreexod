@@ -55,11 +55,10 @@ func TestFlatFlushBeforeMainDB(t *testing.T) {
 					files := []*FlatFileState{
 						&idx.undoState,
 						&idx.rootsState,
-						&idx.proofStatsState,
 					}
 					if !mode.pruned {
 						files = append(files, &idx.targetState, &idx.proofState,
-							&idx.leafDataState, &idx.ttlState)
+							&idx.leafDataState, &idx.ttlState, &idx.proofStatsState)
 					}
 					t.Cleanup(func() {
 						for _, file := range files {
