@@ -1251,16 +1251,18 @@ func loadConfig() (*config, []string, error) {
 			parts := strings.Split(xpub, ":")
 			if len(parts) != 2 {
 				err := fmt.Errorf("unable to parse "+
-					"extendedpubkeywithaddrtype %q -- use the syntax <height>:<hash>",
+					"extendedpubkeywithaddrtype %q -- use the syntax <extendedpubkey>:<address type>",
 					xpub)
 				fmt.Fprintln(os.Stderr, err)
 				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
 			}
 			if parts[1] != "p2pkh" && parts[1] != "p2wpkh" && parts[1] != "p2sh" {
 				err := fmt.Errorf("unrecognized addr option of %s. "+
 					"Use a supported type: {p2pkh, p2wpkh, p2sh}", parts[1])
 				fmt.Fprintln(os.Stderr, err)
 				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
 			}
 
 			cfg.extendedPubkeys[parts[0]] = parts[1]

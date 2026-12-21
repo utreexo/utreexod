@@ -146,9 +146,15 @@ func (idx *UtreexoProofIndex) initBlockSummaryState(bestHeight int32) error {
 		var numLeaves uint64
 		err = idx.db.View(func(dbTx database.Tx) error {
 			stump, err := dbFetchUtreexoState(dbTx, blockHash)
+			if err != nil {
+				return err
+			}
 			numLeaves = stump.NumLeaves
-			return err
+			return nil
 		})
+		if err != nil {
+			return err
+		}
 
 		numAdds := numLeaves - prevNumLeaves
 		prevNumLeaves = numLeaves
@@ -279,6 +285,9 @@ func (idx *UtreexoProofIndex) Init(chain *blockchain.BlockChain,
 
 			return nil
 		})
+		if err != nil {
+			return err
+		}
 
 		// Generate the data for the undo block.
 		delHashes, err := idx.chain.ReconstructUData(ud, *block.Hash())
@@ -296,6 +305,9 @@ func (idx *UtreexoProofIndex) Init(chain *blockchain.BlockChain,
 
 			return nil
 		})
+		if err != nil {
+			return err
+		}
 	}
 
 	// Remove all proofs.

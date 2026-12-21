@@ -1389,6 +1389,10 @@ func (m *WatchOnlyWalletManager) NotifyNewTransactions(txns []*mempool.TxDesc) {
 
 			// Scan the wallet to see if we control the txOut.
 			found, err = m.scanForScript(txOut.PkScript)
+			if err != nil {
+				log.Warnf("NotifyNewTransactions error: %v", err)
+				continue
+			}
 			if !found {
 				continue
 			}
@@ -1452,7 +1456,9 @@ func (m *WatchOnlyWalletManager) deriveNextExKey(xKey *hdkeychain.ExtendedKey, i
 			key, err = receiving.Derive(idx)
 			idx++
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return key, nil
@@ -1472,7 +1478,9 @@ func (m *WatchOnlyWalletManager) writeToDisk() error {
 
 	basePath := filepath.Join(m.config.DataDir, defaultWalletPath)
 	if _, err := os.Stat(basePath); err != nil {
-		os.MkdirAll(basePath, os.ModePerm)
+		if err := os.MkdirAll(basePath, os.ModePerm); err != nil {
+			return fmt.Errorf("Cannot create watch only wallet directory. Error: %v", err)
+		}
 	}
 	walletConfigName := filepath.Join(basePath, defaultWalletConfigName)
 	configFile, err := os.OpenFile(walletConfigName, os.O_RDWR|os.O_CREATE, 0666)
