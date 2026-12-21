@@ -7,7 +7,6 @@ package indexers
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -65,11 +64,6 @@ const (
 	// flatTTLsName is the name given to the ttl data of the flat utreexo proof index.
 	// This name is used as the dataFile in the flat files.
 	flatTTLsName = "ttls"
-
-	// defaultProofGenInterval is the default value used to determine how often
-	// a utreexo accumulator proof should be generated.  An interval of 10 will
-	// make the proof be generated on blocks 10, 20, 30 and so on.
-	defaultProofGenInterval = 10
 
 	// ttlSize denotes how big each ttl is. It's 8 because each ttl is 2 uint32s
 	// (DeathHeight and DeathBlkIndex).
@@ -1248,79 +1242,6 @@ func calcProofOverhead(ud *bip183.UData) float64 {
 	return float64(len(ud.AccProof.Proof)) / float64(len(ud.AccProof.Targets))
 }
 
-// attachBlock attaches the passed in block to the utreexo accumulator state.
-func (idx *FlatUtreexoProofIndex) attachBlock(blk *btcutil.Block, stxos []blockchain.SpentTxOut) error {
-	_, outCount, inskip, outskip := blockchain.DedupeBlock(blk)
-	dels, err := blockchain.BlockToDelLeaves(stxos, idx.chain, blk, inskip)
-	if err != nil {
-		return err
-	}
-
-	adds := blockchain.BlockToAddLeaves(blk, outskip, outCount)
-	ud, err := bip183.GenerateUData(dels, idx.utreexoState.state)
-	if err != nil {
-		return err
-	}
-
-	delHashes := make([]utreexo.Hash, len(dels))
-	for i, del := range dels {
-		delHashes[i] = del.LeafHash()
-	}
-
-	addHashes := make([]utreexo.Leaf, 0, len(adds))
-	for _, add := range adds {
-		addHashes = append(addHashes, utreexo.Leaf{Hash: add.LeafHash(), Remember: false})
-	}
-	err = idx.utreexoState.state.Modify(addHashes, delHashes, ud.AccProof)
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// resyncUtreexoState fetches blocks from start to finish-1 and attaches all the fetched
-// blocks to the utreexo accumulator state.
-func (idx *FlatUtreexoProofIndex) resyncUtreexoState(start, finish int32) error {
-	for h := start; h < finish; h++ {
-		if h == 0 {
-			// nothing to do for genesis blocks.
-			continue
-		}
-
-		blk, err := idx.chain.BlockByHeight(h)
-		if err != nil {
-			return err
-		}
-
-		stxos, err := idx.chain.FetchSpendJournalUnsafe(blk.Block)
-		if err != nil {
-			return err
-		}
-
-		err = idx.attachBlock(blk.Block, stxos)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// printHashes returns the hashes encoded to string.
-func printHashes(hashes []utreexo.Hash) string {
-	str := ""
-	for i, hash := range hashes {
-		str += " " + hex.EncodeToString(hash[:])
-
-		if i != len(hashes)-1 {
-			str += "\n"
-		}
-	}
-
-	return str
-}
-
 // getUndoData returns the data needed for undo. For pruned nodes, we fetch the data from the undo block.
 // For archive nodes, we generate the data from the proof.
 func (idx *FlatUtreexoProofIndex) getUndoData(block *btcutil.Block) (
@@ -2337,7 +2258,7 @@ func DropFlatUtreexoProofIndex(db database.DB, dataDir string, interrupt <-chan 
 // FlatUtreexoProofIndexInitialized returns true if the cfindex has been created previously.
 func FlatUtreexoProofIndexInitialized(db database.DB) bool {
 	var exists bool
-	db.View(func(dbTx database.Tx) error {
+	_ = db.View(func(dbTx database.Tx) error {
 		bucket := dbTx.Metadata().Bucket(flatUtreexoBucketKey)
 		exists = bucket != nil
 		return nil

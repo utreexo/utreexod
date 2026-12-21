@@ -33,10 +33,6 @@ var (
 	// empty is useful when comparing against BlockHash to see if it hasn't been
 	// initialized.
 	empty chainhash.Hash
-
-	// emptyLd is useful when comparing against LeafData to see if it hasn't been
-	// initialized.
-	emptyLd LeafData
 )
 
 // LeafData is all the data that goes into a leaf in the utreexo accumulator.
@@ -212,7 +208,7 @@ func (lh *LeafHasher) HashLeaf(l *LeafData) [32]byte {
 }
 
 // writeVarInt writes a Bitcoin-style variable-length integer directly to w.
-func (lh *LeafHasher) writeVarInt(w io.Writer, val uint64) {
+func (lh *LeafHasher) writeVarInt(w hash.Hash, val uint64) {
 	if val < 0xfd {
 		lh.buf[0] = uint8(val)
 		w.Write(lh.buf[:1])

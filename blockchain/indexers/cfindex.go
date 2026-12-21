@@ -397,7 +397,7 @@ func DropCfIndex(db database.DB, interrupt <-chan struct{}) error {
 // CfIndexInitialized returns true if the cfindex has been created previously.
 func CfIndexInitialized(db database.DB) bool {
 	var exists bool
-	db.View(func(dbTx database.Tx) error {
+	_ = db.View(func(dbTx database.Tx) error {
 		bucket := dbTx.Metadata().Bucket(cfIndexParentBucketKey)
 		exists = bucket != nil
 		return nil

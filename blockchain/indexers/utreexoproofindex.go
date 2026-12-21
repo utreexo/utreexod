@@ -1009,7 +1009,7 @@ func dbDeleteUtreexoState(dbTx database.Tx, hash *chainhash.Hash) error {
 // UtreexoProofIndexInitialized returns true if the cfindex has been created previously.
 func UtreexoProofIndexInitialized(db database.DB) bool {
 	var exists bool
-	db.View(func(dbTx database.Tx) error {
+	_ = db.View(func(dbTx database.Tx) error {
 		bucket := dbTx.Metadata().Bucket(utreexoParentBucketKey)
 		exists = bucket != nil
 		return nil

@@ -826,7 +826,6 @@ func (wm *WatchOnlyWalletManager) GetTx(txHash chainhash.Hash) *wire.MsgTx {
 func (wm *WatchOnlyWalletManager) ProveTx(tx *btcutil.Tx) (*bip183.UData, error) {
 	targetsToProve := []uint64{}
 	leaves := []bip182.LeafData{}
-	leafHashes := []utreexo.Hash{}
 
 	for _, in := range tx.MsgTx().TxIn {
 		outPoint := in.PreviousOutPoint
@@ -842,7 +841,6 @@ func (wm *WatchOnlyWalletManager) ProveTx(tx *btcutil.Tx) (*bip183.UData, error)
 
 		// We're gonna hash it.
 		leafHash := txData.LeafData.LeafHash()
-		leafHashes = append(leafHashes, leafHash)
 
 		for idx, hash := range wm.wallet.UtreexoLeaves {
 			if leafHash == hash {
@@ -1175,7 +1173,7 @@ func (wm *WatchOnlyWalletManager) handleBlockchainNotification(notification *blo
 		if err != nil {
 			retErr := fmt.Errorf("wallet proof invalid at block %d, hash %s. Error %v",
 				block.Height(), block.Hash().String(), err)
-			log.Errorf(retErr.Error())
+			log.Errorf("%v", retErr)
 		}
 
 		// Write the new state to the disk to overwrite the older state.

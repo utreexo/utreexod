@@ -249,3 +249,7 @@ func (w *BDKWallet) UTXOs() []UTXOInfo {
 	}
 	return out
 }
+
+func hashFromBytes(b []byte) chainhash.Hash {
+	return *(*[32]byte)(b)
+}

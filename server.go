@@ -958,7 +958,7 @@ func (sp *serverPeer) OnGetCFilters(_ *peer.Peer, msg *wire.MsgGetCFilters) {
 		break
 
 	default:
-		peerLog.Debug("Filter request for unknown filter: %v",
+		peerLog.Debugf("Filter request for unknown filter: %v",
 			msg.FilterType)
 		return
 	}
@@ -1014,7 +1014,7 @@ func (sp *serverPeer) OnGetCFHeaders(_ *peer.Peer, msg *wire.MsgGetCFHeaders) {
 		break
 
 	default:
-		peerLog.Debug("Filter request for unknown headers for "+
+		peerLog.Debugf("Filter request for unknown headers for "+
 			"filter: %v", msg.FilterType)
 		return
 	}
@@ -1131,7 +1131,7 @@ func (sp *serverPeer) OnGetCFCheckpt(_ *peer.Peer, msg *wire.MsgGetCFCheckpt) {
 		break
 
 	default:
-		peerLog.Debug("Filter request for unknown checkpoints for "+
+		peerLog.Debugf("Filter request for unknown checkpoints for "+
 			"filter: %v", msg.FilterType)
 		return
 	}
@@ -1854,7 +1854,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 	if s.utreexoProofIndex == nil && s.flatUtreexoProofIndex == nil && cfg.NoUtreexo {
 		err := fmt.Errorf("UtreexoProofIndex and FlatUtreexoProofIndex is nil. " +
 			"Cannot fetch utreexo accumulator proofs.")
-		srvrLog.Debugf(err.Error())
+		srvrLog.Debugf("%v", err)
 		if doneChan != nil {
 			doneChan <- struct{}{}
 		}
@@ -1883,7 +1883,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 		// Fetch the necessary leafdatas to create the utreexo data.
 		leafDatas, err := s.txMemPool.FetchLeafDatas(tx.Hash())
 		if err != nil {
-			chanLog.Errorf(err.Error())
+			chanLog.Errorf("%v", err)
 			if doneChan != nil {
 				doneChan <- struct{}{}
 			}
@@ -1898,7 +1898,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 			positions := bip183.PackedHashesToUint64(packedPositions)
 			ud, err := s.chain.GenerateUDataPartial(leafDatas, positions)
 			if err != nil {
-				chanLog.Errorf(err.Error())
+				chanLog.Errorf("%v", err)
 				if doneChan != nil {
 					doneChan <- struct{}{}
 				}
@@ -1918,7 +1918,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 		if packedPositions != nil || len(packedPositions) == 0 {
 			leafDatas, err := blockchain.TxToDelLeaves(tx, s.chain)
 			if err != nil {
-				chanLog.Errorf(err.Error())
+				chanLog.Errorf("%v", err)
 				if doneChan != nil {
 					doneChan <- struct{}{}
 				}
@@ -1928,7 +1928,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 			positions := bip183.PackedHashesToUint64(packedPositions)
 			ud, err := s.utreexoProofIndex.GenerateUDataPartial(leafDatas, positions)
 			if err != nil {
-				chanLog.Errorf(err.Error())
+				chanLog.Errorf("%v", err)
 				if doneChan != nil {
 					doneChan <- struct{}{}
 				}
@@ -1945,7 +1945,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 		if packedPositions != nil || len(packedPositions) == 0 {
 			leafDatas, err := blockchain.TxToDelLeaves(tx, s.chain)
 			if err != nil {
-				chanLog.Errorf(err.Error())
+				chanLog.Errorf("%v", err)
 				if doneChan != nil {
 					doneChan <- struct{}{}
 				}
@@ -1954,7 +1954,7 @@ func (s *server) pushUtreexoTxMsg(sp *serverPeer, hash *chainhash.Hash, packedPo
 			positions := bip183.PackedHashesToUint64(packedPositions)
 			ud, err := s.flatUtreexoProofIndex.GenerateUDataPartial(leafDatas, positions)
 			if err != nil {
-				chanLog.Errorf(err.Error())
+				chanLog.Errorf("%v", err)
 				if doneChan != nil {
 					doneChan <- struct{}{}
 				}
