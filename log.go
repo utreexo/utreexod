@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/btcsuite/btcd/v2transport"
 	"github.com/utreexo/utreexod/addrmgr"
 	"github.com/utreexo/utreexod/bdkwallet"
 	"github.com/utreexo/utreexod/blockchain"
@@ -23,7 +24,6 @@ import (
 	"github.com/utreexo/utreexod/netsync"
 	"github.com/utreexo/utreexod/peer"
 	"github.com/utreexo/utreexod/txscript"
-	"github.com/btcsuite/btcd/v2transport"
 	"github.com/utreexo/utreexod/wallet"
 
 	"github.com/btcsuite/btclog"
@@ -100,25 +100,25 @@ func init() {
 
 // subsystemLoggers maps each subsystem identifier to its associated logger.
 var subsystemLoggers = map[string]btclog.Logger{
-	"ADXR": adxrLog,
-	"AMGR": amgrLog,
-	"CMGR": cmgrLog,
-	"BCDB": bcdbLog,
-	"BTCD": btcdLog,
-	"CHAN": chanLog,
-	"DISC": discLog,
-	"INDX": indxLog,
-	"MINR": minrLog,
-	"PEER": peerLog,
-	"RPCS": rpcsLog,
-	"SCRP": scrpLog,
-	"SRVR": srvrLog,
-	"SYNC": syncLog,
+	"ADXR":                adxrLog,
+	"AMGR":                amgrLog,
+	"CMGR":                cmgrLog,
+	"BCDB":                bcdbLog,
+	"BTCD":                btcdLog,
+	"CHAN":                chanLog,
+	"DISC":                discLog,
+	"INDX":                indxLog,
+	"MINR":                minrLog,
+	"PEER":                peerLog,
+	"RPCS":                rpcsLog,
+	"SCRP":                scrpLog,
+	"SRVR":                srvrLog,
+	"SYNC":                syncLog,
 	"TXMP":                txmpLog,
 	v2transport.Subsystem: v2trLog,
 	"WLLT":                wlltLog,
-	"ELEC": elecLog,
-	"BDKW": bdkwLog,
+	"ELEC":                elecLog,
+	"BDKW":                bdkwLog,
 }
 
 // initLogRotator initializes the logging rotater to write logs to logFile and
