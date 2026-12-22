@@ -27,6 +27,16 @@ func TestHandleConnectionErrorResponse(t *testing.T) {
 			request: `[{"id":7,"method":"server.ping"},1]`,
 			want:    `{"jsonrpc":"2.0","result":null,"error":{"code":-32700,"message":"Parse error"},"id":null}`,
 		},
+		{
+			name:    "no params",
+			request: `{"id":7,"method":"blockchain.scripthash.subscribe"}`,
+			want:    `{"jsonrpc":"2.0","result":null,"error":{"code":-32602,"message":"Invalid parameters"},"id":7}`,
+		},
+		{
+			name:    "fewer params than the method needs",
+			request: `{"id":7,"method":"blockchain.block.headers","params":[0]}`,
+			want:    `{"jsonrpc":"2.0","result":null,"error":{"code":-32602,"message":"Invalid parameters"},"id":7}`,
+		},
 	}
 
 	for _, test := range tests {
