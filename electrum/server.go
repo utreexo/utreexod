@@ -190,6 +190,9 @@ func handleBlockchainBlockHeaders(s *ElectrumServer, cmd *btcjson.Request, conn 
 			startHeight, count)
 	}
 
+	// We only send up to 2016 headers at a time per the electrum protocol.
+	count = min(count, 2016)
+
 	retCount := 0
 	headers := make([]wire.BlockHeader, 0, count)
 	for i := startHeight; i < startHeight+count; i++ {
@@ -205,11 +208,6 @@ func handleBlockchainBlockHeaders(s *ElectrumServer, cmd *btcjson.Request, conn 
 		headers = append(headers, header)
 
 		retCount++
-
-		// We only send up to 2016 headers at a time per the electrum procotol.
-		if retCount >= 2016 {
-			break
-		}
 	}
 
 	var buf bytes.Buffer
