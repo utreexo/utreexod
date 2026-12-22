@@ -159,3 +159,29 @@ func TestRPCError(t *testing.T) {
 		}
 	}
 }
+
+// TestRequestUnmarshalNull ensures a null request, or a null entry in a batch,
+// is unmarshalled into an empty request.
+func TestRequestUnmarshalNull(t *testing.T) {
+	t.Parallel()
+
+	want := btcjson.Request{Params: []json.RawMessage{}}
+
+	var request btcjson.Request
+	err := json.Unmarshal([]byte("null"), &request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(request, want) {
+		t.Fatalf("got request %v, want %v", request, want)
+	}
+
+	var batch []btcjson.Request
+	err = json.Unmarshal([]byte("[null]"), &batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(batch, []btcjson.Request{want}) {
+		t.Fatalf("got batch %v, want %v", batch, []btcjson.Request{want})
+	}
+}
