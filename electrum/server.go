@@ -1012,8 +1012,9 @@ func (s *ElectrumServer) handleConnection(conn net.Conn) {
 					log.Warnf("syntax error at byte offset %d", e.Offset)
 				}
 
-				pid := &msgs[0].ID
-				s.writeErrorResponse(conn, *btcjson.ErrRPCParse, pid)
+				// JSON-RPC requires the id in the response to a parse
+				// error to be null.
+				s.writeErrorResponse(conn, *btcjson.ErrRPCParse, nil)
 				continue
 			}
 
