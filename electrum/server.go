@@ -87,6 +87,23 @@ var rpcHandlersBeforeInit = map[string]commandHandler{
 	"server.version":                     handleVersion,
 }
 
+// rpcMinParams maps RPC command strings to the least number of params their
+// handler reads. Commands that don't read any params are left out.
+var rpcMinParams = map[string]int{
+	"blockchain.block.header":            1,
+	"blockchain.block.headers":           2,
+	"blockchain.estimatefee":             1,
+	"blockchain.scripthash.get_balance":  1,
+	"blockchain.scripthash.get_history":  1,
+	"blockchain.scripthash.get_mempool":  1,
+	"blockchain.scripthash.listunspent":  1,
+	"blockchain.scripthash.subscribe":    1,
+	"blockchain.transaction.broadcast":   1,
+	"blockchain.transaction.get":         1,
+	"blockchain.transaction.get_merkle":  2,
+	"blockchain.transaction.id_from_pos": 3,
+}
+
 func handleBlockchainBlockHeader(s *ElectrumServer, cmd *btcjson.Request, conn net.Conn, closeChan <-chan struct{}) (interface{}, error) {
 	var height int32
 	err := json.Unmarshal(cmd.Params[0], &height)
@@ -173,6 +190,9 @@ func handleBlockchainBlockHeaders(s *ElectrumServer, cmd *btcjson.Request, conn 
 			startHeight, count)
 	}
 
+	// We only send up to 2016 headers at a time per the electrum protocol.
+	count = min(count, 2016)
+
 	retCount := 0
 	headers := make([]wire.BlockHeader, 0, count)
 	for i := startHeight; i < startHeight+count; i++ {
@@ -188,11 +208,6 @@ func handleBlockchainBlockHeaders(s *ElectrumServer, cmd *btcjson.Request, conn 
 		headers = append(headers, header)
 
 		retCount++
-
-		// We only send up to 2016 headers at a time per the electrum procotol.
-		if retCount >= 2016 {
-			break
-		}
 	}
 
 	var buf bytes.Buffer
@@ -920,6 +935,14 @@ func (s *ElectrumServer) handleSingleMsg(msg btcjson.Request, conn net.Conn) {
 		s.writeErrorResponse(conn, *btcjson.ErrRPCMethodNotFound, pid)
 		return
 	}
+	if len(msg.Params) < rpcMinParams[msg.Method] {
+		log.Warnf("got %d params for method %v, need at least %d. Sending error msg to %v",
+			len(msg.Params), msg.Method, rpcMinParams[msg.Method],
+			conn.RemoteAddr().String())
+		pid := &msg.ID
+		s.writeErrorResponse(conn, *btcjson.ErrRPCInvalidParams, pid)
+		return
+	}
 
 	result, err := handler(s, &msg, conn, nil)
 	if err != nil {
@@ -1010,8 +1033,9 @@ func (s *ElectrumServer) handleConnection(conn net.Conn) {
 					log.Warnf("syntax error at byte offset %d", e.Offset)
 				}
 
-				pid := &msgs[0].ID
-				s.writeErrorResponse(conn, *btcjson.ErrRPCParse, pid)
+				// JSON-RPC requires the id in the response to a parse
+				// error to be null.
+				s.writeErrorResponse(conn, *btcjson.ErrRPCParse, nil)
 				continue
 			}
 
