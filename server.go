@@ -1333,7 +1333,7 @@ func (sp *serverPeer) OnGetUtreexoProof(_ *peer.Peer, msg *bip183.MsgGetUtreexoP
 
 	proofHashes := make([]utreexo.Hash, 0, len(udata.AccProof.Proof))
 	for i := 0; i < len(udata.AccProof.Proof); i++ {
-		if msg.IsEntireLeafDataRequested() || msg.IsProofRequestedAtIdx(i) {
+		if msg.IsEntireProofRequested() || msg.IsProofRequestedAtIdx(i) {
 			proofHashes = append(proofHashes, udata.AccProof.Proof[i])
 		}
 	}
