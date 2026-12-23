@@ -1046,12 +1046,13 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		} else {
 			var uView *UtreexoViewpoint
 			err = b.db.View(func(dbTx database.Tx) error {
+				var err error
 				uView, err = dbFetchUtreexoView(dbTx, &block.MsgBlock().Header.PrevBlock)
-				if err != nil {
-					return err
-				}
-				return nil
+				return err
 			})
+			if err != nil {
+				return err
+			}
 
 			// Generate the skips.
 			_, outCount, inskip, outskip := DedupeBlock(block.Block)

@@ -182,7 +182,7 @@ func (m *NodesBackEnd) Delete(k utreexo.Hash) {
 // Length returns the amount of items in the underlying database.
 func (m *NodesBackEnd) Length() int {
 	length := 0
-	m.cache.ForEach(func(_ utreexo.Hash, n utreexobackends.CachedNode) error {
+	_ = m.cache.ForEach(func(_ utreexo.Hash, n utreexobackends.CachedNode) error {
 		// Only count the entry if it's not removed and it's not already
 		// in the database.
 		if !n.IsRemoved() && n.IsFresh() {
@@ -221,15 +221,20 @@ func (m *NodesBackEnd) Length() int {
 
 // ForEach calls the given function for each of the elements in the underlying map.
 func (m *NodesBackEnd) ForEach(fn func(utreexo.Hash, utreexo.Node) error) error {
-	m.cache.ForEach(func(k utreexo.Hash, n utreexobackends.CachedNode) error {
+	err := m.cache.ForEach(func(k utreexo.Hash, n utreexobackends.CachedNode) error {
 		// Only operate on the entry if it's not removed and it's not already
 		// in the database.
 		if !n.IsRemoved() && n.IsFresh() {
-			fn(k, n.Node)
+			if err := fn(k, n.Node); err != nil {
+				return err
+			}
 		}
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
 
 	iter, _ := m.db.NewIter(nil)
 	defer iter.Close()

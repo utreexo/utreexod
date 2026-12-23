@@ -880,14 +880,12 @@ type connAndBytes struct {
 }
 
 type ElectrumServer struct {
-	started     int32
-	shutdown    int32
-	cfg         Config
-	quit        chan int
-	statusLock  sync.RWMutex
-	statusLines map[int]string
-	wg          sync.WaitGroup
-	writeChan   chan []connAndBytes
+	started   int32
+	shutdown  int32
+	cfg       Config
+	quit      chan int
+	wg        sync.WaitGroup
+	writeChan chan []connAndBytes
 
 	headersSubscribers    map[net.Conn]struct{}
 	scriptHashSubscribers map[net.Conn]map[chainhash.Hash]struct{}
@@ -981,10 +979,10 @@ func (s *ElectrumServer) handleConnection(conn net.Conn) {
 	idleTimer := time.AfterFunc(idleTimeout, func() {
 		log.Infof("Electrum client %s no answer for %s -- disconnecting",
 			conn.RemoteAddr(), idleTimeout)
-		conn.Close()
+		_ = conn.Close()
 	})
 
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	reader := bufio.NewReader(conn)
 	for atomic.LoadInt32(&s.shutdown) == 0 {
 		line, err := reader.ReadBytes(delim)

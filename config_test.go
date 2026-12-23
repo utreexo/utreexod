@@ -50,3 +50,64 @@ func TestCreateDefaultConfigFile(t *testing.T) {
 		t.Fatalf("Failed to create a default config file: %v", err)
 	}
 }
+
+func TestLoadConfigInvalidExtendedPubKeyWithAddrType(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "missing colon",
+			value: "xpub12345",
+		},
+		{
+			name:  "too many colons",
+			value: "xpub12345:p2wpkh:extra",
+		},
+		{
+			name:  "unsupported address type",
+			value: "xpub12345:p2tr",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			cfgFile := filepath.Join(tmpDir, "utreexod.conf")
+			if err := os.WriteFile(cfgFile, nil, 0600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+
+			origArgs := os.Args
+			origHome := defaultHomeDir
+			origParams := activeNetParams
+			origRotator := logRotator
+			t.Cleanup(func() {
+				// loadConfig opens a log rotator in tmpDir, so close it
+				// before the temp dir is removed.
+				if logRotator != nil && logRotator != origRotator {
+					logRotator.Close()
+				}
+				logRotator = origRotator
+				os.Args = origArgs
+				defaultHomeDir = origHome
+				activeNetParams = origParams
+			})
+
+			defaultHomeDir = tmpDir
+			os.Args = []string{
+				"utreexod",
+				"--configfile=" + cfgFile,
+				"--datadir=" + filepath.Join(tmpDir, "data"),
+				"--logdir=" + filepath.Join(tmpDir, "logs"),
+				"--watchonlywallet",
+				"--registerextendedpubkeyswithaddresstypetowatchonlywallet=" + tc.value,
+			}
+
+			_, _, err := loadConfig()
+			if err == nil {
+				t.Fatalf("expected loadConfig error for %q, got nil", tc.value)
+			}
+		})
+	}
+}

@@ -43,3 +43,12 @@ Simply run:
 ```bash
 ./utreexod
 ```
+
+## TLS Certificates for a Hostname
+
+If you are starting `utreexod` with TLS and want to make it available via a hostname, then you will need to generate the TLS certificates for that host with btcd's `gencerts` tool. For example,
+
+```bash
+go install github.com/btcsuite/btcd/cmd/gencerts@latest
+gencerts --host=myhostname.example.com --directory=/home/me/.utreexod/
+```

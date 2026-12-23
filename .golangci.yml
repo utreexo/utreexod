@@ -1,14 +1,22 @@
 version: "2"
+run:
+  build-tags:
+    - rpctest
+    - bdkwallet
 linters:
-  disable-all: true
-  disable:
-    - unused
-    - ineffassign
-    - errcheck
-    - staticcheck
+  default: none
   enable:
     - govet
     - unconvert
+    - ineffassign
+    - errcheck
+    - staticcheck
+    - unused
+  settings:
+    staticcheck:
+      checks:
+        - "SA*"
+        - "-SA1019"
   exclusions:
     generated: lax
     presets:
@@ -17,15 +25,23 @@ linters:
       - legacy
       - std-error-handling
     paths:
-      - bdkwallet/bdkgo/bdkgo.go
       - bdkwallet/bdkgo/
+    rules:
+      # Enforce stricter linters on utreexod-owned code without churning
+      # upstream-bound btcd forks.
+      - path-except: '^(bip182|bip183|utreexoblock|utreexoparams|blockchain/indexers|netsync|wallet|electrum|bdkwallet)/|^blockchain/utreexo'
+        linters:
+          - ineffassign
+          - staticcheck
+          - unused
+      - path-except: '^(bip182|bip183|utreexoblock|utreexoparams|blockchain/indexers|wallet|electrum|bdkwallet)/|^blockchain/utreexo'
+        linters:
+          - errcheck
+      - path: '_test\.go$'
+        linters:
+          - errcheck
 formatters:
   exclusions:
     generated: lax
     paths:
-      - bdkwallet/bdkgo/bdkgo.go
-      - bdkwallet/bdkgo
-run:
-  skip-dirs:
-    - bdkwallet/bdkgo/bdkgo.go
-    - bdkwallet/bdkgo
+      - bdkwallet/bdkgo/

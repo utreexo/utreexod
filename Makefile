@@ -1,4 +1,7 @@
 UNIFFI_BINDGEN_GO_VERSION := 0.4.0+v0.28.3
+PKG ?= ./...
+
+.PHONY: help install-rust install-uniffi-bindgen-go build-bdk build-utreexod build-utreexod-without-bdk install test verify-fast verify-pr all clean
 
 help: ## Display help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -25,6 +28,12 @@ install: build-bdk ## Install binaries to GOPATH
 test: build-bdk ## Run all test
 	cargo test
 	sh ./goclean.sh
+
+verify-fast: ## Fast unit tests, boundary check, and go vet (no cgo/nix)
+	sh ./scripts/verify.sh fast $(PKG)
+
+verify-pr: ## Race tests, golangci-lint, and gofmt (uses nix develop if needed)
+	sh ./scripts/verify.sh pr $(PKG)
 
 all: build-bdk build-utreexod ## Build all
 

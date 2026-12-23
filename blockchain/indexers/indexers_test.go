@@ -1181,14 +1181,11 @@ func TestUtreexoRootsAndSummaryState(t *testing.T) {
 	}
 
 	blockHeights := []int32{1, 2, 3, 4}
-	blockHashes := make([]*chainhash.Hash, 0, len(blockHeights))
 	for _, height := range blockHeights {
-		hash, err := chain.BlockHashByHeight(height)
+		_, err := chain.BlockHashByHeight(height)
 		if err != nil {
 			t.Fatal(err)
 		}
-
-		blockHashes = append(blockHashes, hash)
 	}
 }
 

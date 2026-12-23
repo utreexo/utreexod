@@ -1,0 +1,12 @@
+# Local nix/tool caches, generated FFI bindings, and scratch files
+.go/
+.cargo/
+.opencode/
+target/
+bdkwallet/bdkgo/
+tmptmp/
+tmp/
+pprofs-took/
+btcd-202*/
+utreexod-202*/
+*.log

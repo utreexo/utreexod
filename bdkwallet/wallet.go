@@ -96,7 +96,3 @@ type UTXOInfo struct {
 	DerivationIndex uint
 	Confirmations   uint // number of confirmations for this utxo
 }
-
-func hashFromBytes(b []byte) chainhash.Hash {
-	return *(*[32]byte)(b)
-}
