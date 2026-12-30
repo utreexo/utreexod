@@ -283,57 +283,7 @@ func (idx *FlatUtreexoProofIndex) initUtreexoRootsState() error {
 // For each of the committed ttl, it checks that the ttl value is able to be calculated
 // at that height. If it's not, then the ttl is set to 0.
 func (idx *FlatUtreexoProofIndex) initTTLState(height int32) (*utreexo.Pollard, error) {
-	p := utreexo.NewAccumulator()
-
-	// Add ttl for block 0. This is so that the ttl on height 1 also has a target
-	// of 1.
-	emptyTTL := bip183.UtreexoTTL{}
-	buf := bytes.NewBuffer(make([]byte, 0, emptyTTL.SerializeSize()))
-	err := emptyTTL.Serialize(buf)
-	if err != nil {
-		return nil, err
-	}
-	rootHash := sha256.Sum256(buf.Bytes())
-	err = p.Modify([]utreexo.Leaf{{Hash: rootHash}}, nil, utreexo.Proof{})
-	if err != nil {
-		return nil, err
-	}
-
-	for h := int32(1); h <= height; h++ {
-		ttls, err := idx.fetchTTLs(h)
-		if err != nil {
-			return nil, err
-		}
-
-		// If the leaf was spent after the given height, we reset it to 0
-		// as it's not spent at the height and thus doesn't have a ttl value
-		// we can use.
-		for i, ttl := range ttls {
-			if ttl.DeathHeight > uint32(height) {
-				ttls[i].DeathHeight = 0
-				ttls[i].DeathBlkIndex = 0
-			}
-		}
-
-		ttl := bip183.UtreexoTTL{
-			BlockHeight: uint32(h),
-			TTLs:        ttls,
-		}
-
-		buf := bytes.NewBuffer(make([]byte, 0, ttl.SerializeSize()))
-		err = ttl.Serialize(buf)
-		if err != nil {
-			return nil, err
-		}
-		rootHash := sha256.Sum256(buf.Bytes())
-
-		err = p.Modify([]utreexo.Leaf{{Hash: rootHash}}, nil, utreexo.Proof{})
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &p, nil
+	return idx.initTTLStateParallel(height)
 }
 
 // Init initializes the flat utreexo proof index. This is part of the Indexer
@@ -360,6 +310,20 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 			idx.leafDataState.BestHeight(), idx.ttlState.BestHeight())
 	}
 
+	// Roll back any flat files ahead of LevelDB's persisted tip before
+	// recovering pending TTL spool patches or replaying the forest.
+	err := idx.consistentFlatFileState(tipHeight)
+	if err != nil {
+		return err
+	}
+
+	if !idx.config.Pruned {
+		workers := computeTTLBudget(idx.config.MaxMemoryUsage).applyWorkers
+		if err := RecoverPendingTTLSpool(&idx.ttlState, idx.config.DataDir, tipHeight, workers); err != nil {
+			return err
+		}
+	}
+
 	// Init Utreexo State.
 	uState, err := InitUtreexoState(idx.config, chain, &idx.ttlState, tipHash, tipHeight)
 	if err != nil {
@@ -367,11 +331,6 @@ func (idx *FlatUtreexoProofIndex) Init(chain *blockchain.BlockChain,
 	}
 	idx.utreexoState = uState
 	idx.lastFlushTime = time.Now()
-
-	err = idx.consistentFlatFileState(tipHeight)
-	if err != nil {
-		return err
-	}
 
 	err = idx.initUtreexoRootsState()
 	if err != nil {
