@@ -34,12 +34,23 @@ type NeedsInputser interface {
 }
 
 // ProofPipeliner is an optional interface that indexers can implement to
-// enable record mode with background proof generation during catch-up.
-// When enabled, ConnectBlock uses Forest.Record (no hashing) and a
-// background goroutine runs RehashAndProve concurrently.
+// enable multi-block epoch batching with background proof generation during
+// catch-up.
 type ProofPipeliner interface {
 	StartProofPipeline() error
+	DrainProofPipeline() error
 	StopProofPipeline() error
+	StoredTip() (chainhash.Hash, int32, bool)
+	FlushNeeded() bool
+}
+
+// RangeCatchUper is an optional interface that indexers can implement to catch
+// up a contiguous range of main-chain blocks directly using an overlapped
+// bulk engine when no sibling indexers require interleaved catch-up.
+type RangeCatchUper interface {
+	CatchUpRange(chain *blockchain.BlockChain, startHeight, endHeight int32,
+		commitTip func(hash chainhash.Hash, height int32) error,
+		interrupt <-chan struct{}) error
 }
 
 // Indexer provides a generic interface for an indexer that is managed by an

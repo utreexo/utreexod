@@ -1086,3 +1086,173 @@ func TestStoreFailureDoesNotPublishOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(8), info.Size())
 }
+
+// TestOverWriteLastAndEmptyRecords verifies offset-based boundary checks for
+// the latest stored record (height == currentHeight), empty records, and
+// negative offsets without issuing header preads.
+func TestOverWriteLastAndEmptyRecords(t *testing.T) {
+	ff := NewFlatFileState()
+	require.NoError(t, ff.Init(t.TempDir(), "last-empty"))
+	t.Cleanup(func() { ff.dataFile.Close(); ff.offsetFile.Close() })
+
+	require.NoError(t, ff.StoreData(1, nil))
+	require.NoError(t, ff.StoreData(2, []byte("0123456789abcdef")))
+
+	// Empty record at height 1 rejects any non-empty overwrite.
+	require.Error(t, ff.OverWrite(1, 0, []byte("x")))
+
+	// Negative offset and overflow past currentOffset on last record must fail.
+	require.Error(t, ff.OverWrite(2, -1, []byte("a")))
+	require.Error(t, ff.OverWrite(2, 12, []byte("12345")))
+
+	// Exact end-aligned overwrite on last record must succeed.
+	require.NoError(t, ff.OverWrite(2, 8, []byte("ABCDEFGH")))
+	got, err := ff.FetchData(2)
+	require.NoError(t, err)
+	require.Equal(t, []byte("01234567ABCDEFGH"), got)
+}
+
+func TestStoreBatchFramedParityAndAtomicity(t *testing.T) {
+	t.Parallel()
+
+	refDir := t.TempDir()
+	batchDir := t.TempDir()
+
+	refFF := NewFlatFileState()
+	require.NoError(t, refFF.Init(refDir, "ref"))
+	t.Cleanup(func() { _ = refFF.Close() })
+
+	batchFF := NewFlatFileState()
+	require.NoError(t, batchFF.Init(batchDir, "batch"))
+	t.Cleanup(func() { _ = batchFF.Close() })
+
+	records := [][]byte{
+		nil,
+		[]byte("a"),
+		[]byte("hello world 1234567890"),
+		{},
+		bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 128),
+		[]byte("tail"),
+	}
+	for i, rec := range records {
+		require.NoError(t, refFF.StoreData(int32(i+1), rec))
+	}
+
+	// Split framed records across multiple chunks (including an empty chunk).
+	var chunk0, chunk1 []byte
+	recLens := make([]uint32, len(records))
+	for i, rec := range records {
+		recLens[i] = uint32(len(rec))
+		if i < 3 {
+			chunk0 = AppendFramedRecord(chunk0, rec)
+		} else {
+			chunk1 = AppendFramedRecord(chunk1, rec)
+		}
+	}
+	require.NoError(t, batchFF.StoreBatchFramed(1, [][]byte{chunk0, nil, chunk1}, recLens))
+
+	// Byte-for-bit equality of both dataFile and offsetFile.
+	refData, err := os.ReadFile(filepath.Join(refDir, "ref.dat"))
+	require.NoError(t, err)
+	batchData, err := os.ReadFile(filepath.Join(batchDir, "batch.dat"))
+	require.NoError(t, err)
+	require.Equal(t, refData, batchData)
+
+	refOff, err := os.ReadFile(filepath.Join(refDir, offsetFileName))
+	require.NoError(t, err)
+	batchOff, err := os.ReadFile(filepath.Join(batchDir, offsetFileName))
+	require.NoError(t, err)
+	require.Equal(t, refOff, batchOff)
+
+	for h := int32(1); h <= int32(len(records)); h++ {
+		want, err := refFF.FetchData(h)
+		require.NoError(t, err)
+		got, err := batchFF.FetchData(h)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+
+	// Mismatched byte length must fail without mutating state.
+	require.Error(t, batchFF.StoreBatchFramed(int32(len(records)+1), [][]byte{[]byte("short")}, []uint32{10}))
+	require.Equal(t, int32(len(records)), batchFF.BestHeight())
+
+	// Closed dataFile must not publish offsets.
+	failFF := NewFlatFileState()
+	require.NoError(t, failFF.Init(t.TempDir(), "fail-batch"))
+	t.Cleanup(func() { _ = failFF.offsetFile.Close() })
+	require.NoError(t, failFF.dataFile.Close())
+
+	framed := AppendFramedRecord(nil, []byte("unwritten"))
+	require.Error(t, failFF.StoreBatchFramed(1, [][]byte{framed}, []uint32{uint32(len("unwritten"))}))
+	require.Equal(t, int32(0), failFF.BestHeight())
+	require.Len(t, failFF.offsets, 1)
+	info, err := failFF.offsetFile.Stat()
+	require.NoError(t, err)
+	require.Equal(t, int64(8), info.Size())
+}
+
+func TestFlatFileInitPreservesProofStatsAndTrimsOrphanTail(t *testing.T) {
+	t.Parallel()
+
+	// 1. Raw unframed ProofStats at currentHeight == 0 must survive reopen intact.
+	statsDir := t.TempDir()
+	statsFF := NewFlatFileState()
+	require.NoError(t, statsFF.Init(statsDir, "utreexoproofstats"))
+	wantStats := ProofStats{
+		BlockHeight:           337206,
+		BlockProofOverheadSum: 12345.678,
+		BlockProofCount:       185000,
+		TotalDels:             150000000,
+		LdSize:                500000000,
+		LdCount:               150000000,
+		TgSize:                400000000,
+		TgCount:               150000000,
+		ProofSize:             9000000000,
+		ProofCount:            280000000,
+	}
+	require.NoError(t, wantStats.WritePStats(statsFF))
+	require.NoError(t, statsFF.Close())
+
+	reopenStats := NewFlatFileState()
+	require.NoError(t, reopenStats.Init(statsDir, "utreexoproofstats"))
+	t.Cleanup(func() { _ = reopenStats.Close() })
+
+	var gotStats ProofStats
+	require.NoError(t, gotStats.InitPStats(reopenStats))
+	require.Equal(t, wantStats, gotStats)
+
+	// 2. Framed orphan bytes at height 0 (starting with magicBytes) must be truncated.
+	orphan0Dir := t.TempDir()
+	o0 := NewFlatFileState()
+	require.NoError(t, o0.Init(orphan0Dir, "orphan0"))
+	_, err := o0.dataFile.WriteAt(AppendFramedRecord(nil, []byte("uncommitted")), 0)
+	require.NoError(t, err)
+	require.NoError(t, o0.Close())
+
+	o0Reopen := NewFlatFileState()
+	require.NoError(t, o0Reopen.Init(orphan0Dir, "orphan0"))
+	t.Cleanup(func() { _ = o0Reopen.Close() })
+	o0Info, err := o0Reopen.dataFile.Stat()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), o0Info.Size())
+
+	// 3. Framed orphan trailing bytes past currentHeight > 0 must be truncated.
+	orphanNDir := t.TempDir()
+	oN := NewFlatFileState()
+	require.NoError(t, oN.Init(orphanNDir, "orphanN"))
+	require.NoError(t, oN.StoreData(1, []byte("committed")))
+	goodSize := oN.currentOffset
+	_, err = oN.dataFile.WriteAt(AppendFramedRecord(nil, []byte("trailing")), goodSize)
+	require.NoError(t, err)
+	require.NoError(t, oN.Close())
+
+	oNReopen := NewFlatFileState()
+	require.NoError(t, oNReopen.Init(orphanNDir, "orphanN"))
+	t.Cleanup(func() { _ = oNReopen.Close() })
+	oNInfo, err := oNReopen.dataFile.Stat()
+	require.NoError(t, err)
+	require.Equal(t, goodSize, oNInfo.Size())
+	rec, err := oNReopen.FetchData(1)
+	require.NoError(t, err)
+	require.Equal(t, []byte("committed"), rec)
+}

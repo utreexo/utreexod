@@ -44,7 +44,7 @@ func fastLog2Floor(n uint32) uint8 {
 //
 //	genesis -> 1 -> 2 -> 3 -> 4a -> 5a -> 6a
 type chainView struct {
-	mtx   sync.Mutex
+	mtx   sync.RWMutex
 	nodes []*blockNode
 }
 
@@ -75,9 +75,9 @@ func (c *chainView) genesis() *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Genesis() *blockNode {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	genesis := c.genesis()
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return genesis
 }
 
@@ -99,9 +99,9 @@ func (c *chainView) tip() *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Tip() *blockNode {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	tip := c.tip()
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return tip
 }
 
@@ -176,9 +176,9 @@ func (c *chainView) height() int32 {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Height() int32 {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	height := c.height()
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return height
 }
 
@@ -200,9 +200,9 @@ func (c *chainView) nodeByHeight(height int32) *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) NodeByHeight(height int32) *blockNode {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	node := c.nodeByHeight(height)
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return node
 }
 
@@ -211,11 +211,14 @@ func (c *chainView) NodeByHeight(height int32) *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Equals(other *chainView) bool {
-	c.mtx.Lock()
-	other.mtx.Lock()
+	if c == other {
+		return true
+	}
+	c.mtx.RLock()
+	other.mtx.RLock()
 	equals := len(c.nodes) == len(other.nodes) && c.tip() == other.tip()
-	other.mtx.Unlock()
-	c.mtx.Unlock()
+	other.mtx.RUnlock()
+	c.mtx.RUnlock()
 	return equals
 }
 
@@ -233,9 +236,9 @@ func (c *chainView) contains(node *blockNode) bool {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Contains(node *blockNode) bool {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	contains := c.contains(node)
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return contains
 }
 
@@ -275,9 +278,9 @@ func (c *chainView) next(node *blockNode) *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) Next(node *blockNode) *blockNode {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	next := c.next(node)
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return next
 }
 
@@ -340,9 +343,9 @@ func (c *chainView) findFork(node *blockNode) *blockNode {
 //
 // This function is safe for concurrent access.
 func (c *chainView) FindFork(node *blockNode) *blockNode {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	fork := c.findFork(node)
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return fork
 }
 
@@ -422,8 +425,8 @@ func (c *chainView) blockLocator(node *blockNode) BlockLocator {
 //
 // This function is safe for concurrent access.
 func (c *chainView) BlockLocator(node *blockNode) BlockLocator {
-	c.mtx.Lock()
+	c.mtx.RLock()
 	locator := c.blockLocator(node)
-	c.mtx.Unlock()
+	c.mtx.RUnlock()
 	return locator
 }

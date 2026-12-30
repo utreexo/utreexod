@@ -2124,10 +2124,10 @@ func (b *BlockChain) HeightRange(startHeight, endHeight int32) ([]chainhash.Hash
 		return nil, nil
 	}
 
-	// Grab a lock on the chain view to prevent it from changing due to a
+	// Grab a read lock on the chain view to prevent it from changing due to a
 	// reorg while building the hashes.
-	b.bestChain.mtx.Lock()
-	defer b.bestChain.mtx.Unlock()
+	b.bestChain.mtx.RLock()
+	defer b.bestChain.mtx.RUnlock()
 
 	// When the requested start height is after the most recent best chain
 	// height, there is nothing to do.
@@ -2210,8 +2210,8 @@ func (b *BlockChain) IntervalBlockHashes(endHash *chainhash.Hash, interval int,
 	resultsLength := int(endHeight) / interval
 	hashes := make([]chainhash.Hash, resultsLength)
 
-	b.bestChain.mtx.Lock()
-	defer b.bestChain.mtx.Unlock()
+	b.bestChain.mtx.RLock()
+	defer b.bestChain.mtx.RUnlock()
 
 	blockNode := endNode
 	for index := int(endHeight) / interval; index > 0; index-- {

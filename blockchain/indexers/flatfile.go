@@ -215,8 +215,30 @@ func (ff *FlatFileState) Init(path, dataName string) error {
 	}
 
 	// Test if we can fetch the last stored data.
-	_, err = ff.FetchData(ff.currentHeight)
+	lastData, err := ff.FetchData(ff.currentHeight)
 	if err == nil {
+		// Trim any orphan trailing bytes written to dataFile before
+		// offsetFile was published (e.g., an interrupted batch write).
+		// Note: proofStatsState stores raw unframed ProofStats at offset 0
+		// without publishing height > 0 offsets, so at currentHeight == 0 we
+		// only truncate orphan framed records that start with magicBytes.
+		if ff.currentHeight > 0 {
+			exactEnd := ff.offsets[ff.currentHeight] + 8 + int64(len(lastData))
+			if ff.currentOffset > exactEnd {
+				if err := ff.dataFile.Truncate(exactEnd); err != nil {
+					return err
+				}
+				ff.currentOffset = exactEnd
+			}
+		} else if ff.currentOffset >= 4 {
+			var hdr [4]byte
+			if n, rerr := ff.dataFile.ReadAt(hdr[:], 0); rerr == nil && n == 4 && bytes.Equal(hdr[:], magicBytes[:]) {
+				if err := ff.dataFile.Truncate(0); err != nil {
+					return err
+				}
+				ff.currentOffset = 0
+			}
+		}
 		return nil
 	}
 
@@ -283,6 +305,83 @@ func (ff *FlatFileState) StoreData(height int32, data []byte) error {
 	return nil
 }
 
+// AppendFramedRecord appends a single FlatFileState framed record
+// ([magicBytes(4) | bigEndianLen(4) | payload]) directly to dst.
+func AppendFramedRecord(dst []byte, payload []byte) []byte {
+	dst = append(dst, magicBytes[:]...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(payload)))
+	return append(dst, payload...)
+}
+
+// StoreBatchFramed writes a contiguous batch of pre-framed records starting at
+// startHeight to dataFile, then publishes all offsets in a single offsetFile
+// WriteAt call only after every data chunk succeeds.
+//
+// Each record in framedChunks must be framed via AppendFramedRecord and the sum
+// of len(chunk) across framedChunks must equal sum(8 + recordLens[i]).
+//
+// This function is safe for concurrent access.
+func (ff *FlatFileState) StoreBatchFramed(startHeight int32, framedChunks [][]byte,
+	recordLens []uint32) error {
+
+	if len(recordLens) == 0 {
+		return nil
+	}
+
+	ff.mtx.Lock()
+	defer ff.mtx.Unlock()
+
+	if startHeight != ff.currentHeight+1 || startHeight <= 0 {
+		return fmt.Errorf("Passed in height not the next block in sequence. "+
+			"Expected height of %d but got %d", ff.currentHeight+1, startHeight)
+	}
+
+	var expectedBytes int64
+	for _, rl := range recordLens {
+		expectedBytes += int64(rl) + 8
+	}
+	var actualBytes int64
+	for _, chunk := range framedChunks {
+		actualBytes += int64(len(chunk))
+	}
+	if actualBytes != expectedBytes {
+		return fmt.Errorf("StoreBatchFramed byte mismatch at height %d: framed=%d, expected=%d",
+			startHeight, actualBytes, expectedBytes)
+	}
+
+	// Write all framed data chunks sequentially before publishing any offsets.
+	writeOff := ff.currentOffset
+	for _, chunk := range framedChunks {
+		if len(chunk) == 0 {
+			continue
+		}
+		if _, err := ff.dataFile.WriteAt(chunk, writeOff); err != nil {
+			return err
+		}
+		writeOff += int64(len(chunk))
+	}
+
+	// Build and publish all offsets in a single WriteAt syscall.
+	offsetBuf := make([]byte, len(recordLens)*8)
+	curOff := ff.currentOffset
+	for i, rl := range recordLens {
+		binary.BigEndian.PutUint64(offsetBuf[i*8:(i+1)*8], uint64(curOff))
+		curOff += int64(rl) + 8
+	}
+	if _, err := ff.offsetFile.WriteAt(offsetBuf, int64(startHeight)*8); err != nil {
+		return err
+	}
+
+	curOff = ff.currentOffset
+	for _, rl := range recordLens {
+		ff.offsets = append(ff.offsets, curOff)
+		curOff += int64(rl) + 8
+	}
+	ff.currentOffset = curOff
+	ff.currentHeight += int32(len(recordLens))
+	return nil
+}
+
 // OverWrite overwrites the given data at the height and offset.
 func (ff *FlatFileState) OverWrite(height, offset int32, data []byte) error {
 	ff.mtx.Lock()
@@ -308,27 +407,28 @@ func (ff *FlatFileState) overwriteLocked(height, offset int32, data []byte) erro
 	if fOffset < 0 || (height > 1 && fOffset == 0) {
 		return fmt.Errorf("cannot overwrite height %d: invalid record offset %d", height, fOffset)
 	}
-	// Validate the destination's framing before using its declared payload
-	// size to bound the write.
-	header := make([]byte, 8)
-	_, err := ff.dataFile.ReadAt(header, fOffset)
-	if err != nil {
-		return err
+	// Compute the payload bound directly from in-memory offsets instead of
+	// allocating a header buffer and issuing a pread syscall before every write.
+	var nextOffset int64
+	if height < ff.currentHeight {
+		nextOffset = ff.offsets[height+1]
+	} else {
+		nextOffset = ff.currentOffset
 	}
-	if !bytes.Equal(header[:4], magicBytes[:]) {
-		return fmt.Errorf("cannot overwrite height %d: read wrong magic of %x",
-			height, header[:4])
+	recordSize := nextOffset - fOffset - 8
+	if recordSize < 0 {
+		return fmt.Errorf("cannot overwrite height %d: invalid record span [%d, %d)",
+			height, fOffset, nextOffset)
 	}
 	// Keep the entire write inside the payload; an unchecked TTL offset could
 	// otherwise overwrite this record's header or the following record.
-	recordSize := int64(binary.BigEndian.Uint32(header[4:]))
 	if offset < 0 || int64(offset)+int64(len(data)) > recordSize {
 		return fmt.Errorf("overwrite outside height %d record: offset %d, size %d, record size %d",
 			height, offset, len(data), recordSize)
 	}
 	writeOffset := fOffset + 8 + int64(offset)
 
-	_, err = ff.dataFile.WriteAt(data, writeOffset)
+	_, err := ff.dataFile.WriteAt(data, writeOffset)
 	return err
 }
 

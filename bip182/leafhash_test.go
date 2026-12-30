@@ -10,6 +10,9 @@ import (
 	"encoding/hex"
 	"io"
 	"testing"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 func TestTaggedHash512_256(t *testing.T) {
@@ -38,5 +41,30 @@ func TestTaggedHash512_256(t *testing.T) {
 		if !bytes.Equal(got[:], expect[:]) {
 			t.Fatalf("expected %s, got %s", hex.EncodeToString(expect[:]), hex.EncodeToString(got[:]))
 		}
+	}
+}
+
+func TestLeafHasherZeroAllocs(t *testing.T) {
+	ld := LeafData{
+		BlockHash:  chainhash.Hash{1, 2, 3, 4},
+		OutPoint:   wire.OutPoint{Hash: chainhash.Hash{5, 6, 7, 8}, Index: 2},
+		Height:     123456,
+		IsCoinBase: false,
+		Amount:     50_000_000,
+		PkScript:   []byte{0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
+	}
+
+	lh := NewLeafHasher()
+	want := ld.LeafHash()
+	got := lh.HashLeaf(&ld)
+	if got != want {
+		t.Fatalf("LeafHasher mismatch: got %x, want %x", got, want)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = lh.HashLeaf(&ld)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op from LeafHasher.HashLeaf, got %v", allocs)
 	}
 }

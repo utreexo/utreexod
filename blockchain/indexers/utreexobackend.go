@@ -7,7 +7,6 @@ package indexers
 import (
 	"bytes"
 	"fmt"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,10 +14,10 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/utreexo/utreexo"
+	"github.com/utreexo/utreexo/forest"
 	"github.com/utreexo/utreexod/bip183"
 	"github.com/utreexo/utreexod/blockchain"
 	"github.com/utreexo/utreexod/database"
-	"github.com/utreexo/utreexod/utreexoparams"
 )
 
 const (
@@ -56,7 +55,7 @@ type UtreexoConfig struct {
 // information.  It contains the entire, non-pruned accumulator.
 type UtreexoState struct {
 	config *UtreexoConfig
-	state  *utreexo.Forest
+	state  *forest.Forest
 }
 
 // utreexoBasePath returns the base path of where the utreexo state should be
@@ -196,7 +195,7 @@ func (idx *FlatUtreexoProofIndex) Flush(bestHash *chainhash.Hash, mode blockchai
 	// Catch the proof pipeline up so the committed state is exactly the
 	// post-block state of bestHash. Crash recovery replays the blocks
 	// after that label on top of whatever this flush commits.
-	if err := idx.drainProofPipeline(); err != nil {
+	if err := idx.DrainProofPipeline(); err != nil {
 		return err
 	}
 
@@ -252,8 +251,25 @@ func (idx *FlatUtreexoProofIndex) flushUtreexoState(bestHash *chainhash.Hash) er
 
 // CloseUtreexoState flushes and closes the utreexo database state.
 func (idx *FlatUtreexoProofIndex) CloseUtreexoState() error {
-	bestHash := idx.chain.BestSnapshot().Hash
-	return idx.utreexoState.state.Close(bestHash)
+	var stopErr error
+	if idx.proofPipeline != nil {
+		stopErr = idx.StopProofPipeline()
+	}
+
+	var bestHash chainhash.Hash
+	if storedHash, _, valid := idx.StoredTip(); valid {
+		bestHash = storedHash
+	} else if consistencyHash, err := idx.utreexoState.state.ReadConsistencyHash(); err == nil && consistencyHash != [32]byte{} {
+		bestHash = chainhash.Hash(consistencyHash)
+	} else if idx.chain != nil {
+		bestHash = idx.chain.BestSnapshot().Hash
+	}
+
+	closeErr := idx.utreexoState.state.Close(bestHash)
+	if stopErr != nil {
+		return stopErr
+	}
+	return closeErr
 }
 
 // serializeUndoBlock serializes all the data that's needed for undoing a full utreexo state
@@ -369,70 +385,7 @@ func (us *UtreexoState) initConsistentUtreexoState(chain *blockchain.BlockChain,
 		"consistent at block %s (%d) but the index tip is at block %s (%d),  This may "+
 		"take a long time...", savedHash.String(), currentHeight, tipHash.String(), tipHeight)
 
-	for h := currentHeight + 1; h <= tipHeight; h++ {
-		// Don't include genesis blocks.
-		if h == 0 {
-			continue
-		}
-
-		block, err := chain.BlockByHeight(h)
-		if err != nil {
-			return err
-		}
-
-		stxos, err := chain.FetchSpendJournal(block.Block)
-		if err != nil {
-			return err
-		}
-
-		_, outCount, inskip, outskip := blockchain.DedupeBlock(block.Block)
-		dels, err := blockchain.BlockToDelLeaves(stxos, chain, block.Block, inskip)
-		if err != nil {
-			return err
-		}
-		adds := blockchain.BlockToAddLeaves(block.Block, outskip, outCount)
-
-		ud, err := bip183.GenerateUData(dels, us.state)
-		if err != nil {
-			return err
-		}
-		delHashes := make([]utreexo.Hash, len(ud.LeafDatas))
-		for i := range delHashes {
-			delHashes[i] = ud.LeafDatas[i].LeafHash()
-		}
-
-		addHashes := make([]utreexo.Leaf, 0, len(adds))
-		for _, add := range adds {
-			addHashes = append(addHashes, utreexo.Leaf{Hash: add.LeafHash(), Remember: false})
-		}
-
-		if us.config.Pruned {
-			err := us.state.Modify(addHashes, delHashes, ud.AccProof)
-			if err != nil {
-				return err
-			}
-		} else {
-			createIndexes, err := us.state.ModifyAndReturnTTLs(addHashes, delHashes, ud.AccProof)
-			if err != nil {
-				return err
-			}
-
-			err = writeTTLs(block.Height(), createIndexes, ud.LeafDatas, ttlIdx)
-			if err != nil {
-				return err
-			}
-		}
-
-		if us.state.FlushNeeded() {
-			log.Infof("Flushing the utreexo state to disk...")
-			err = us.state.Flush(*block.Hash())
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return replayForestFastForward(us, chain, ttlIdx, currentHeight+1, tipHeight)
 }
 
 // InitUtreexoState returns an initialized utreexo state. If there isn't an
@@ -444,43 +397,24 @@ func InitUtreexoState(cfg *UtreexoConfig, chain *blockchain.BlockChain, ttlIdx *
 	log.Infof("Initializing Utreexo state from '%s'", basePath)
 	defer log.Info("Utreexo state loaded")
 
-	// Presize the position map to the next power of 2 above the assume
-	// utreexo point's leaf count to avoid costly resizes during initial
-	// block download.
-	presizeLeaves := uint64(1) << bits.Len64(utreexoparams.AssumeUtreexoPoint(cfg.Params.Net).NumLeaves)
-	forest, err := utreexo.OpenForest(basePath,
-		utreexo.MaxCacheMemory(cfg.MaxMemoryUsage),
-		utreexo.ExpectedMaxLeaves(presizeLeaves),
+	// Map --utreexoproofindexmaxmemory directly to the compact split tile cache
+	// budget (MaxCacheMemory). The live position index starts small and grows
+	// smoothly per shard as live UTXOs accumulate.
+	fState, err := forest.Open(basePath,
+		forest.WithMaxCacheMemory(cfg.MaxMemoryUsage),
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// A forest left in record mode comes from a run that was cut off
-	// during the proof pipeline's catch-up. The recovered state may hold
-	// recorded blocks not yet covered by a rehash pass. Running that pass
-	// is free when the recovered flush was taken with the pipeline
-	// drained. Exit record mode afterward so the replay below can use the
-	// Modify paths, which refuse to run while the flag is set.
-	if forest.IsRecordMode() {
-		log.Infof("The utreexo forest was left in record mode, " +
-			"catching up the parent hashes with a rehash pass...")
-		if _, _, _, err := forest.RehashAndProve(nil); err != nil {
-			return nil, fmt.Errorf("RehashAndProve: %w", err)
-		}
-		if err := forest.ExitRecordMode(); err != nil {
-			return nil, fmt.Errorf("ExitRecordMode: %w", err)
-		}
-	}
-
 	uState := &UtreexoState{
 		config: cfg,
-		state:  forest,
+		state:  fState,
 	}
 
-	// Read the saved consistency hash from metaFile (written atomically by WAL).
+	// Read the saved consistency hash from meta.dat (written atomically by superblock flip).
 	var savedHash *chainhash.Hash
-	consistencyHash, err := forest.ReadConsistencyHash()
+	consistencyHash, err := fState.ReadConsistencyHash()
 	if err == nil && consistencyHash != [32]byte{} {
 		h := chainhash.Hash(consistencyHash)
 		savedHash = &h

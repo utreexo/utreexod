@@ -6,9 +6,11 @@ package blockchain
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -21,6 +23,7 @@ import (
 	"github.com/utreexo/utreexod/database"
 	"github.com/utreexo/utreexod/txscript"
 	"github.com/utreexo/utreexod/utreexoblock"
+	"golang.org/x/crypto/ripemd160" //nolint:staticcheck // Bitcoin HASH160 requires RIPEMD-160
 )
 
 // UtreexoViewpoint is the compact state of the chainstate using the utreexo accumulator
@@ -261,20 +264,35 @@ func BlockToDelOPs(
 // the block, or is spent only once.  Block validation rejects those spends,
 // so don't use the skip lists to decide what a block may spend.
 func DedupeBlock(blk *btcutil.Block) (inCount, outCount int, inskip []uint32, outskip []uint32) {
+	txs := blk.Transactions()
+	if len(txs) == 0 {
+		return 0, 0, nil, nil
+	}
+	if len(txs) == 1 {
+		// Coinbase-only block: cannot be deduped, zero map allocations.
+		msgTx := txs[0].MsgTx()
+		return len(msgTx.TxIn), len(msgTx.TxOut), nil, nil
+	}
+
 	// 1. Collect all transaction hashes so the input loop can recognize
-	// a reference to a transaction anywhere in this block.
-	txids := make(map[chainhash.Hash]struct{}, len(blk.Transactions()))
-	for _, tx := range blk.Transactions() {
+	// a reference to a transaction anywhere in this block, and count
+	// non-coinbase inputs to pre-size inmap.
+	txids := make(map[chainhash.Hash]struct{}, len(txs))
+	nonCbIns := 0
+	for idx, tx := range txs {
 		txids[*tx.Hash()] = struct{}{}
+		if idx > 0 {
+			nonCbIns += len(tx.MsgTx().TxIn)
+		}
 	}
 
 	// 2. Record each outpoint referenced by a non-coinbase input. Only
 	// the first reference to an output from an earlier block needs a
 	// proof. Put the other input indexes on the inskip list.
 	var i uint32
-	inmap := make(map[wire.OutPoint]struct{})
+	inmap := make(map[wire.OutPoint]struct{}, nonCbIns)
 
-	for coinbase, tx := range blk.Transactions() {
+	for coinbase, tx := range txs {
 		if coinbase == 0 { // coinbase tx can't be deduped
 			i += uint32(len(tx.MsgTx().TxIn)) // coinbase can have many inputs
 			continue
@@ -295,7 +313,7 @@ func DedupeBlock(blk *btcutil.Block) (inCount, outCount int, inskip []uint32, ou
 	// BlockToAddLeaves omits it. Count the coinbase outputs when
 	// computing each output's index.
 	i = 0
-	for coinbase, tx := range blk.Transactions() {
+	for coinbase, tx := range txs {
 		txOut := tx.MsgTx().TxOut
 		if coinbase == 0 { // coinbase tx can't be deduped
 			i += uint32(len(txOut)) // coinbase can have multiple outputs
@@ -541,76 +559,54 @@ func getReconstructScriptType(sigScript, pkScript []byte, witness wire.TxWitness
 			return txscript.NonStandardTy,
 				fmt.Errorf("Have %v script but sigscript is %v", class.String(), sigScript)
 		}
-		script, err := reconstructScript(sigScript, witness, txscript.PubKeyHashTy)
-		if err != nil {
-			return txscript.NonStandardTy, err
+		if len(pkScript) == 25 && bytes.Equal(btcutil.Hash160(lastScriptPushData(sigScript)), pkScript[3:23]) {
+			return txscript.PubKeyHashTy, nil
 		}
-		if !bytes.Equal(script, pkScript) {
-			log.Debugf("expected pkscript of %v but got %v",
-				hex.EncodeToString(pkScript),
-				hex.EncodeToString(script))
-			return txscript.NonStandardTy, nil
-		}
-
-		return txscript.PubKeyHashTy, nil
+		return txscript.NonStandardTy, nil
 
 	case txscript.ScriptHashTy:
 		if len(sigScript) == 0 {
 			return txscript.NonStandardTy,
 				fmt.Errorf("Have %v script but sigscript is %v", class.String(), sigScript)
 		}
-		script, err := reconstructScript(sigScript, witness, txscript.ScriptHashTy)
-		if err != nil {
-			return txscript.NonStandardTy, err
+		if len(pkScript) == 23 && bytes.Equal(btcutil.Hash160(lastScriptPushData(sigScript)), pkScript[2:22]) {
+			return txscript.ScriptHashTy, nil
 		}
-		if !bytes.Equal(script, pkScript) {
-			log.Debugf("expected pkscript of %v but got %v",
-				hex.EncodeToString(pkScript),
-				hex.EncodeToString(script))
-			return txscript.NonStandardTy, nil
-		}
-
-		return txscript.ScriptHashTy, nil
+		return txscript.NonStandardTy, nil
 
 	case txscript.WitnessV0PubKeyHashTy:
 		if len(witness) == 0 {
 			return txscript.NonStandardTy,
 				fmt.Errorf("Have %v script but witness is %v", class.String(), witness)
 		}
-		script, err := reconstructScript(sigScript, witness, txscript.WitnessV0PubKeyHashTy)
-		if err != nil {
-			return txscript.NonStandardTy, err
+		if len(pkScript) == 22 && bytes.Equal(btcutil.Hash160(witness[len(witness)-1]), pkScript[2:22]) {
+			return txscript.WitnessV0PubKeyHashTy, nil
 		}
-		if !bytes.Equal(script, pkScript) {
-			log.Debugf("expected pkscript of %v but got %v",
-				hex.EncodeToString(pkScript),
-				hex.EncodeToString(script))
-			return txscript.NonStandardTy, nil
-		}
-
-		return txscript.WitnessV0PubKeyHashTy, nil
+		return txscript.NonStandardTy, nil
 
 	case txscript.WitnessV0ScriptHashTy:
 		if len(witness) == 0 {
 			return txscript.NonStandardTy,
 				fmt.Errorf("Have %v script but witness is %v", class.String(), witness)
 		}
-		script, err := reconstructScript(sigScript, witness, txscript.WitnessV0ScriptHashTy)
-		if err != nil {
-			return txscript.NonStandardTy, err
+		hash := chainhash.HashH(witness[len(witness)-1])
+		if len(pkScript) == 34 && bytes.Equal(hash[:], pkScript[2:34]) {
+			return txscript.WitnessV0ScriptHashTy, nil
 		}
-		if !bytes.Equal(script, pkScript) {
-			log.Debugf("expected pkscript of %v but got %v",
-				hex.EncodeToString(pkScript),
-				hex.EncodeToString(script))
-			return txscript.NonStandardTy, nil
-		}
-
-		return txscript.WitnessV0ScriptHashTy, nil
+		return txscript.NonStandardTy, nil
 	default:
 	}
 
 	return txscript.NonStandardTy, nil
+}
+
+func lastScriptPushData(script []byte) []byte {
+	var data []byte
+	tokenizer := txscript.MakeScriptTokenizer(0, script)
+	for tokenizer.Next() {
+		data = tokenizer.Data()
+	}
+	return data
 }
 
 // reconstructScript reconstructs the script from the witness for standard
@@ -860,6 +856,392 @@ func BlockToDelLeaves(stxos []SpentTxOut, chain *BlockChain, block *btcutil.Bloc
 	}
 
 	return
+}
+
+// BlockToDelLeavesWithHashes is equivalent to BlockToDelLeaves but resolves
+// creation block hashes from a pre-snapshotted height->hash slice instead of
+// acquiring chainView locks on every spent input.
+func BlockToDelLeavesWithHashes(stxos []SpentTxOut, hashes []chainhash.Hash,
+	block *btcutil.Block, inskip []uint32) ([]bip182.LeafData, error) {
+
+	var delLeaves []bip182.LeafData
+	if capEst := len(stxos) - len(inskip); capEst > 0 {
+		delLeaves = make([]bip182.LeafData, 0, capEst)
+	}
+
+	var blockInIdx uint32
+	for idx, tx := range block.Transactions() {
+		if idx == 0 {
+			blockInIdx += uint32(len(tx.MsgTx().TxIn))
+			continue
+		}
+
+		for _, txIn := range tx.MsgTx().TxIn {
+			if len(inskip) > 0 && inskip[0] == blockInIdx {
+				inskip = inskip[1:]
+				blockInIdx++
+				continue
+			}
+
+			stxo := stxos[blockInIdx-1]
+			if stxo.Height < 0 || int(stxo.Height) >= len(hashes) {
+				return nil, fmt.Errorf("Couldn't find blockhash for height %d",
+					stxo.Height)
+			}
+
+			var pkType bip182.PkType
+			scriptType, err := getReconstructScriptType(
+				txIn.SignatureScript, stxo.PkScript, txIn.Witness)
+			if err != nil {
+				log.Debugf("getReconstructScriptType error. %v. "+
+					"Defaulting to bip182.OtherTy", err)
+				scriptType = txscript.NonStandardTy
+			}
+			switch scriptType {
+			case txscript.PubKeyHashTy:
+				pkType = bip182.PubKeyHashTy
+			case txscript.WitnessV0PubKeyHashTy:
+				pkType = bip182.WitnessV0PubKeyHashTy
+			case txscript.ScriptHashTy:
+				pkType = bip182.ScriptHashTy
+			case txscript.WitnessV0ScriptHashTy:
+				pkType = bip182.WitnessV0ScriptHashTy
+			default:
+				pkType = bip182.OtherTy
+			}
+
+			delLeaves = append(delLeaves, bip182.LeafData{
+				BlockHash:             hashes[stxo.Height],
+				OutPoint:              txIn.PreviousOutPoint,
+				Amount:                stxo.Amount,
+				ReconstructablePkType: pkType,
+				PkScript:              stxo.PkScript,
+				Height:                stxo.Height,
+				IsCoinBase:            stxo.IsCoinBase,
+			})
+			blockInIdx++
+		}
+	}
+
+	return delLeaves, nil
+}
+
+// BlockUtreexoScratch holds reusable per-worker buffers for zero-allocation
+// bulk extraction of Utreexo add/del leaves and txid computation.
+type BlockUtreexoScratch struct {
+	txBuf   []byte
+	txids   []chainhash.Hash
+	txidSet map[chainhash.Hash]struct{}
+	inmap   map[wire.OutPoint]struct{}
+	inskip  []uint32
+	adds    []bip182.LeafData
+	dels    []bip182.LeafData
+	ripemd  hash.Hash
+	h160Buf [20]byte
+}
+
+func (s *BlockUtreexoScratch) hash160(data []byte) []byte {
+	sha := sha256.Sum256(data)
+	if s.ripemd == nil {
+		s.ripemd = ripemd160.New()
+	} else {
+		s.ripemd.Reset()
+	}
+	_, _ = s.ripemd.Write(sha[:])
+	return s.ripemd.Sum(s.h160Buf[:0])
+}
+
+func (s *BlockUtreexoScratch) reconstructScriptType(sigScript, pkScript []byte, witness wire.TxWitness) (txscript.ScriptClass, error) {
+	class := txscript.GetScriptClass(pkScript)
+	switch class {
+	case txscript.PubKeyHashTy:
+		if len(sigScript) == 0 {
+			return txscript.NonStandardTy,
+				fmt.Errorf("Have %v script but sigscript is %v", class.String(), sigScript)
+		}
+		if len(pkScript) == 25 && bytes.Equal(s.hash160(lastScriptPushData(sigScript)), pkScript[3:23]) {
+			return txscript.PubKeyHashTy, nil
+		}
+		return txscript.NonStandardTy, nil
+
+	case txscript.ScriptHashTy:
+		if len(sigScript) == 0 {
+			return txscript.NonStandardTy,
+				fmt.Errorf("Have %v script but sigscript is %v", class.String(), sigScript)
+		}
+		if len(pkScript) == 23 && bytes.Equal(s.hash160(lastScriptPushData(sigScript)), pkScript[2:22]) {
+			return txscript.ScriptHashTy, nil
+		}
+		return txscript.NonStandardTy, nil
+
+	case txscript.WitnessV0PubKeyHashTy:
+		if len(witness) == 0 {
+			return txscript.NonStandardTy,
+				fmt.Errorf("Have %v script but witness is %v", class.String(), witness)
+		}
+		if len(pkScript) == 22 && bytes.Equal(s.hash160(witness[len(witness)-1]), pkScript[2:22]) {
+			return txscript.WitnessV0PubKeyHashTy, nil
+		}
+		return txscript.NonStandardTy, nil
+
+	case txscript.WitnessV0ScriptHashTy:
+		if len(witness) == 0 {
+			return txscript.NonStandardTy,
+				fmt.Errorf("Have %v script but witness is %v", class.String(), witness)
+		}
+		h := sha256.Sum256(witness[len(witness)-1])
+		if len(pkScript) == 34 && bytes.Equal(h[:], pkScript[2:34]) {
+			return txscript.WitnessV0ScriptHashTy, nil
+		}
+		return txscript.NonStandardTy, nil
+	default:
+	}
+
+	return txscript.NonStandardTy, nil
+}
+
+// ClearLeaves zeroes and resets the adds/dels slices so PkScript references
+// can be garbage collected immediately after leaf hashing and encoding.
+func (s *BlockUtreexoScratch) ClearLeaves() {
+	clear(s.adds)
+	s.adds = s.adds[:0]
+	clear(s.dels)
+	s.dels = s.dels[:0]
+}
+
+func appendCompactSize(dst []byte, v uint64) []byte {
+	switch {
+	case v < 0xfd:
+		return append(dst, byte(v))
+	case v <= 0xffff:
+		return binary.LittleEndian.AppendUint16(append(dst, 0xfd), uint16(v))
+	case v <= 0xffffffff:
+		return binary.LittleEndian.AppendUint32(append(dst, 0xfe), uint32(v))
+	default:
+		return binary.LittleEndian.AppendUint64(append(dst, 0xff), v)
+	}
+}
+
+// computeTxHashFast computes the non-witness double-SHA256 txid directly into a
+// reusable byte buffer without wire.BtcEncode's binaryFreeList channel pool or
+// per-tx sha256.New() heap allocations.
+func computeTxHashFast(tx *wire.MsgTx, buf []byte) (chainhash.Hash, []byte) {
+	buf = buf[:0]
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(tx.Version))
+	buf = appendCompactSize(buf, uint64(len(tx.TxIn)))
+	for _, in := range tx.TxIn {
+		buf = append(buf, in.PreviousOutPoint.Hash[:]...)
+		buf = binary.LittleEndian.AppendUint32(buf, in.PreviousOutPoint.Index)
+		buf = appendCompactSize(buf, uint64(len(in.SignatureScript)))
+		buf = append(buf, in.SignatureScript...)
+		buf = binary.LittleEndian.AppendUint32(buf, in.Sequence)
+	}
+	buf = appendCompactSize(buf, uint64(len(tx.TxOut)))
+	for _, out := range tx.TxOut {
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(out.Value))
+		buf = appendCompactSize(buf, uint64(len(out.PkScript)))
+		buf = append(buf, out.PkScript...)
+	}
+	buf = binary.LittleEndian.AppendUint32(buf, tx.LockTime)
+
+	first := sha256.Sum256(buf)
+	return chainhash.Hash(sha256.Sum256(first[:])), buf
+}
+
+// ExtractBlockUtreexoLeaves performs DedupeBlock + BlockToAddLeaves +
+// BlockToDelLeavesWithHashes in a single pass using reusable worker scratch
+// buffers, eliminating per-block map/slice allocations and wire.BtcEncode
+// tx-hashing overhead during bulk catch-up.
+//
+// The returned adds and dels slices are backed by s and remain valid until the
+// next call to ExtractBlockUtreexoLeaves or s.ClearLeaves().
+func ExtractBlockUtreexoLeaves(
+	s *BlockUtreexoScratch,
+	block *btcutil.Block,
+	blockHash chainhash.Hash,
+	stxos []SpentTxOut,
+	hashes []chainhash.Hash,
+	chain *BlockChain,
+) ([]bip182.LeafData, []bip182.LeafData, error) {
+	txs := block.MsgBlock().Transactions
+	nTx := len(txs)
+	s.adds = s.adds[:0]
+	s.dels = s.dels[:0]
+	if nTx == 0 {
+		return s.adds, s.dels, nil
+	}
+
+	if cap(s.txids) < nTx {
+		s.txids = make([]chainhash.Hash, nTx)
+	} else {
+		s.txids = s.txids[:nTx]
+	}
+
+	height := block.Height()
+
+	// Fast path: coinbase-only block (no inputs to dedupe or delete, no maps).
+	if nTx == 1 {
+		txid, buf := computeTxHashFast(txs[0], s.txBuf)
+		s.txBuf = buf
+		for outIdx, txOut := range txs[0].TxOut {
+			if IsUnspendable(txOut) {
+				continue
+			}
+			s.adds = append(s.adds, bip182.LeafData{
+				BlockHash: blockHash,
+				OutPoint: wire.OutPoint{
+					Hash:  txid,
+					Index: uint32(outIdx),
+				},
+				Amount:     txOut.Value,
+				PkScript:   txOut.PkScript,
+				Height:     height,
+				IsCoinBase: true,
+			})
+		}
+		return s.adds, s.dels, nil
+	}
+
+	// 1. Compute all txids once and populate reusable txidSet.
+	if s.txidSet == nil {
+		s.txidSet = make(map[chainhash.Hash]struct{}, nTx)
+	} else {
+		clear(s.txidSet)
+	}
+	nonCbIns := 0
+	for idx, msgTx := range txs {
+		txid, buf := computeTxHashFast(msgTx, s.txBuf)
+		s.txBuf = buf
+		s.txids[idx] = txid
+		s.txidSet[txid] = struct{}{}
+		if idx > 0 {
+			nonCbIns += len(msgTx.TxIn)
+		}
+	}
+
+	// 2. Dedupe inputs using reusable inmap and build inskip.
+	if s.inmap == nil {
+		s.inmap = make(map[wire.OutPoint]struct{}, nonCbIns)
+	} else {
+		clear(s.inmap)
+	}
+	s.inskip = s.inskip[:0]
+	var inIdx uint32
+	for idx, msgTx := range txs {
+		if idx == 0 {
+			inIdx += uint32(len(msgTx.TxIn))
+			continue
+		}
+		for _, in := range msgTx.TxIn {
+			_, inBlock := s.txidSet[in.PreviousOutPoint.Hash]
+			_, repeated := s.inmap[in.PreviousOutPoint]
+			if inBlock || repeated {
+				s.inskip = append(s.inskip, inIdx)
+			}
+			s.inmap[in.PreviousOutPoint] = struct{}{}
+			inIdx++
+		}
+	}
+
+	// 3. Build dels directly while skipping inskip.
+	inskip := s.inskip
+	var blockInIdx uint32
+	for idx, msgTx := range txs {
+		if idx == 0 {
+			blockInIdx += uint32(len(msgTx.TxIn))
+			continue
+		}
+		for _, txIn := range msgTx.TxIn {
+			if len(inskip) > 0 && inskip[0] == blockInIdx {
+				inskip = inskip[1:]
+				blockInIdx++
+				continue
+			}
+			stxo := stxos[blockInIdx-1]
+			var createHash chainhash.Hash
+			if hashes != nil {
+				if stxo.Height < 0 || int(stxo.Height) >= len(hashes) {
+					return nil, nil, fmt.Errorf("Couldn't find blockhash for height %d", stxo.Height)
+				}
+				createHash = hashes[stxo.Height]
+			} else {
+				if chain == nil {
+					return nil, nil, fmt.Errorf("Passed in chain is nil. Cannot make delLeaves")
+				}
+				bh, err := chain.BlockHashByHeight(stxo.Height)
+				if err != nil {
+					return nil, nil, err
+				}
+				if bh == nil {
+					return nil, nil, fmt.Errorf("Couldn't find blockhash for height %d", stxo.Height)
+				}
+				createHash = *bh
+			}
+
+			var pkType bip182.PkType
+			scriptType, err := s.reconstructScriptType(
+				txIn.SignatureScript, stxo.PkScript, txIn.Witness)
+			if err != nil {
+				log.Debugf("getReconstructScriptType error. %v. "+
+					"Defaulting to bip182.OtherTy", err)
+				scriptType = txscript.NonStandardTy
+			}
+			switch scriptType {
+			case txscript.PubKeyHashTy:
+				pkType = bip182.PubKeyHashTy
+			case txscript.WitnessV0PubKeyHashTy:
+				pkType = bip182.WitnessV0PubKeyHashTy
+			case txscript.ScriptHashTy:
+				pkType = bip182.ScriptHashTy
+			case txscript.WitnessV0ScriptHashTy:
+				pkType = bip182.WitnessV0ScriptHashTy
+			default:
+				pkType = bip182.OtherTy
+			}
+
+			s.dels = append(s.dels, bip182.LeafData{
+				BlockHash:             createHash,
+				OutPoint:              txIn.PreviousOutPoint,
+				Amount:                stxo.Amount,
+				ReconstructablePkType: pkType,
+				PkScript:              stxo.PkScript,
+				Height:                stxo.Height,
+				IsCoinBase:            stxo.IsCoinBase,
+			})
+			blockInIdx++
+		}
+	}
+
+	// 4. Build adds directly, skipping unspendable outputs and outputs spent
+	// within the same block (present in s.inmap).
+	for idx, msgTx := range txs {
+		txid := s.txids[idx]
+		isCb := idx == 0
+		for outIdx, txOut := range msgTx.TxOut {
+			if IsUnspendable(txOut) {
+				continue
+			}
+			op := wire.OutPoint{
+				Hash:  txid,
+				Index: uint32(outIdx),
+			}
+			if !isCb {
+				if _, spentInBlock := s.inmap[op]; spentInBlock {
+					continue
+				}
+			}
+			s.adds = append(s.adds, bip182.LeafData{
+				BlockHash:  blockHash,
+				OutPoint:   op,
+				Amount:     txOut.Value,
+				PkScript:   txOut.PkScript,
+				Height:     height,
+				IsCoinBase: isCb,
+			})
+		}
+	}
+
+	return s.adds, s.dels, nil
 }
 
 // TxToDelLeaves takes a tx and generates the leaf datas for all the inputs.  The
