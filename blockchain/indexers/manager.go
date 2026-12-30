@@ -545,6 +545,19 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		if batchTx == nil {
 			return nil
 		}
+		// Drain and store any pipelined proof epochs before committing
+		// indexerHeights so a crash never leaves the main DB tip ahead of
+		// proof_flat/roots_flat.
+		for _, indexer := range m.enabledIndexes {
+			if pp, ok := indexer.(ProofPipeliner); ok {
+				if err := pp.DrainProofPipeline(); err != nil {
+					_ = batchTx.Rollback()
+					batchTx = nil
+					batchCount = 0
+					return err
+				}
+			}
+		}
 		err := batchTx.Commit()
 		batchTx = nil
 		batchCount = 0

@@ -203,7 +203,7 @@ type config struct {
 	V2Transport                bool  `long:"v2transport" description:"Enable P2P v2 encrypted transport protocol (BIP324) (default: false)"`
 	UtreexoProofIndex          bool  `long:"utreexoproofindex" description:"Maintain a utreexo proof for all blocks"`
 	FlatUtreexoProofIndex      bool  `long:"flatutreexoproofindex" description:"Maintain a utreexo proof for all blocks in flat files"`
-	UtreexoProofIndexMaxMemory int64 `long:"utreexoproofindexmaxmemory" description:"The maxmimum memory in mebibytes (MiB) that the utreexo proof indexes will use up. Default of 500MiB. Minimum of 250MiB"`
+	UtreexoProofIndexMaxMemory int64 `long:"utreexoproofindexmaxmemory" description:"The maximum memory in mebibytes (MiB) for the utreexo forest tile cache (MaxCacheMemory, in addition to the live position index and upper-tree footprint). Default of 500MiB. Minimum of 250MiB"`
 	CFilters                   bool  `long:"cfilters" description:"Enable committed filtering (CF) support"`
 	NoPeerBloomFilters         bool  `long:"nopeerbloomfilters" description:"Disable bloom filtering support"`
 	DropAddrIndex              bool  `long:"dropaddrindex" description:"Deletes the address-based transaction index from the database on start up and then exits."`

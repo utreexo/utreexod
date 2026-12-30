@@ -64,3 +64,5 @@ require (
 )
 
 go 1.25
+
+replace github.com/utreexo/utreexo => github.com/kcalvinalvin/utreexo-utreexo v0.0.0-20261230154839-8b20e6f4059d

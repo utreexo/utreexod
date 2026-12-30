@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/utreexo/utreexo"
+	"github.com/utreexo/utreexo/forest"
 	"github.com/utreexo/utreexod/bip182"
 	"github.com/utreexo/utreexod/bip183"
 	"github.com/utreexo/utreexod/blockchain"
@@ -141,15 +142,14 @@ type FlatUtreexoProofIndex struct {
 	// The time of when the utreexo state was last flushed.
 	lastFlushTime time.Time
 
-	// proofPipeline runs RehashAndProve in a background goroutine
-	// while the preprocess goroutine continues with Record for the next
-	// block. nil when record mode is not active.
+	// proofPipeline runs a 3-stage epoch pipeline (Preprocess -> forest.ApplyBatch
+	// -> Store flat files) during catch-up. nil when not in catch-up pipeline mode.
 	proofPipeline *proofPipeline
 
-	// catchUpUndoStartHeight is the first height during index catch-up that
-	// must run through synchronous Forest.Modify and (when pruned) store real
-	// undo records. Zero outside catch-up so all live pruned ConnectBlock
-	// calls persist undo records.
+	// catchUpUndoStartHeight is the first height during pruned index catch-up
+	// that must run through synchronous ConnectBlock and store real undo
+	// records. Zero outside catch-up so all live pruned ConnectBlock calls
+	// persist undo records.
 	catchUpUndoStartHeight int32
 }
 
@@ -709,14 +709,12 @@ func (idx *FlatUtreexoProofIndex) ConnectBlock(dbTx database.Tx, block *btcutil.
 	}
 
 	if idx.proofPipeline != nil {
-		if block.Height() < idx.catchUpUndoStartHeight {
+		if !idx.config.Pruned || block.Height() < idx.catchUpUndoStartHeight {
 			return idx.connectBlockRecord(dbTx, block, stxos)
 		}
-		// Entering the trailing prunedUndoBlockWindow blocks: drain and exit
-		// record mode so these blocks run through synchronous ConnectBlock,
-		// which uses Forest.Modify (required for Forest.Undo to unwind
-		// deletions cleanly on reorgs in both archival and pruned modes) and
-		// writes real undo records in pruned mode.
+		// Entering the trailing prunedUndoBlockWindow blocks in pruned mode:
+		// drain and stop the pipeline so these blocks run through synchronous
+		// ConnectBlock and write real undo records.
 		if err := idx.StopProofPipeline(); err != nil {
 			return err
 		}
@@ -813,29 +811,32 @@ func (idx *FlatUtreexoProofIndex) ConnectBlock(dbTx database.Tx, block *btcutil.
 }
 
 // rawBlockItem is a block + stxos sent from the main thread to the
-// preprocessing goroutine. This is the minimal data needed; all CPU-heavy
-// work (DedupeBlock, LeafHash, Record) is done off the main thread.
+// preprocessing goroutine. All CPU-heavy work (DedupeBlock, LeafHash,
+// ApplyBatch, flat-file store) runs off the main thread.
 type rawBlockItem struct {
 	block *btcutil.Block
 	stxos []blockchain.SpentTxOut
 }
 
-// recordItem is the unit of work handed from preprocess to the record
-// goroutine. It carries the hashed leaves needed by Forest.Record along
-// with the per-block data needed downstream.
-type recordItem struct {
-	delHashes []utreexo.Hash
-	addHashes []utreexo.Hash
+// preprocessedBlock holds one block's hashed leaves and metadata ready to be
+// grouped into a forest.ApplyBatch epoch.
+type preprocessedBlock struct {
+	input     forest.BlockInput
 	leafDatas []bip182.LeafData
 	height    int32
 	numAdds   int
 	numDels   int
 }
 
-// storeItem is the unit of work handed from recordAndProve to the store
-// goroutine. It carries the outputs of RehashAndProve together
-// with the block metadata needed to write proof, roots, TTLs, and undo
-// data to disk.
+// epochBatch is a contiguous batch of preprocessed blocks handed from Stage 1
+// (Preprocess) to Stage 2 (forest.ApplyBatch).
+type epochBatch struct {
+	blocks []preprocessedBlock
+}
+
+// storeItem is the unit of work handed from Stage 2 (forest.ApplyBatch) to
+// Stage 3 (Store). It carries canonical BIP-0181 proofs, roots, TTL create
+// indexes, and block metadata to persist into flat files.
 type storeItem struct {
 	roots          []utreexo.Hash
 	numLeaves      uint64
@@ -847,29 +848,30 @@ type storeItem struct {
 	numDels        int
 }
 
-// proofPipeline is a 3-stage pipeline for IBD proof generation.
+// proofPipeline is a 3-stage epoch pipeline for IBD proof generation:
+//  1. Preprocess goroutine: DedupeBlock + BlockTo*Leaves + LeafHash -> accumulate epochBatch
+//  2. Apply goroutine:      forest.ApplyBatch (parallel multi-block proof engine) -> storeCh
+//  3. Store goroutine:      serialize + write proof/roots/TTLs/undo flat files to disk
 //
-// Three concurrent stages:
-//  1. Preprocess goroutine:     DedupeBlock + BlockTo*Leaves + LeafHash → recordCh
-//  2. RecordAndProve goroutine: Forest.Record + RehashAndProve → storeCh
-//  3. Store goroutine:          serialize + write proof/roots/TTLs/undo to disk
-//
-// At steady state blocks N, N+1, N+2 are each in a different stage.
-// Forest.Record and Forest.RehashAndProve run sequentially per block in stage 2
-// (both already serialize on the forest mutex, and pairing them ensures
-// RehashAndProve captures block N's exact roots, numLeaves, and proof before
-// block N+1 is recorded), while stages 1 and 3 overlap freely with the forest
-// work.
+// Manager.Init calls DrainProofPipeline before committing indexerHeights (every
+// 128 blocks), guaranteeing a crash never leaves the main DB tip ahead of
+// proof_flat/roots_flat.
 type proofPipeline struct {
 	rawCh  chan rawBlockItem
 	errCh  chan error    // first pipeline error (capacity 1)
-	doneCh chan struct{} // closed when preprocess() exits
+	doneCh chan struct{} // closed when preprocess (and downstream stages) exit
 }
 
-// pipelineBuffer controls how many blocks can queue between stages.
-const pipelineBuffer = 32
+const (
+	// pipelineBuffer controls how many blocks can queue in rawCh/storeCh.
+	pipelineBuffer = 128
 
-// newProofPipeline starts the background goroutines.
+	// pipelineEpochSize matches Manager.Init's 128-block DB commit cadence so
+	// each commit batch executes as a single parallel forest.ApplyBatch epoch.
+	pipelineEpochSize = 128
+)
+
+// newProofPipeline starts the 3-stage epoch pipeline goroutines.
 func newProofPipeline(idx *FlatUtreexoProofIndex) *proofPipeline {
 	pp := &proofPipeline{
 		rawCh:  make(chan rawBlockItem, pipelineBuffer),
@@ -881,25 +883,22 @@ func newProofPipeline(idx *FlatUtreexoProofIndex) *proofPipeline {
 	return pp
 }
 
-// preprocess is the preprocess goroutine (stage 1). It does DedupeBlock +
-// BlockTo*Leaves + LeafHash for each raw block, then hands the hashed
-// leaves off to the recordAndProve goroutine. It also spawns and orchestrates
-// the recordAndProve and store goroutines.
+// preprocess is Stage 1: runs DedupeBlock + BlockTo*Leaves + LeafHash for each
+// raw block, accumulates blocks into epochs of up to pipelineEpochSize, and
+// orchestrates Stage 2 (ApplyBatch) and Stage 3 (Store).
 func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 	defer close(pp.doneCh)
 
-	// recordCh connects preprocess → recordAndProve goroutine.
-	// storeCh connects recordAndProve → store goroutine.
-	recordCh := make(chan recordItem, pipelineBuffer)
+	epochCh := make(chan epochBatch, 2)
 	storeCh := make(chan storeItem, pipelineBuffer)
-	recordDone := make(chan struct{})
+	applyDone := make(chan struct{})
 	storeDone := make(chan struct{})
 
-	// Stage 3: store. Drains storeCh; on error, reports once and keeps
-	// draining so recordAndProve is never blocked on a full storeCh.
+	// Stage 3: store flat files. Drains storeCh; on error reports once and keeps
+	// draining so Stage 2 never blocks on a full storeCh.
 	go func() {
 		defer close(storeDone)
-		var stored = true
+		stored := true
 		for item := range storeCh {
 			if !stored {
 				continue
@@ -914,49 +913,79 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 		}
 	}()
 
-	// Stage 2: recordAndProve. Drains recordCh; on error, reports once and
-	// keeps draining so preprocess is never blocked on a full recordCh.
+	// Stage 2: forest.ApplyBatch. Drains epochCh; on error reports once and keeps
+	// draining so Stage 1 never blocks.
 	go func() {
-		defer close(recordDone)
+		defer close(applyDone)
 		defer close(storeCh)
-		var ok = true
-		for item := range recordCh {
-			if !ok {
+		ok := true
+		for batch := range epochCh {
+			if !ok || len(batch.blocks) == 0 {
 				continue
 			}
-			si, err := idx.recordAndProve(item)
+			inputs := make([]forest.BlockInput, len(batch.blocks))
+			for i := range batch.blocks {
+				inputs[i] = batch.blocks[i].input
+			}
+
+			idx.mtx.Lock()
+			results, err := idx.utreexoState.state.ApplyBatch(inputs, forest.BatchOptions{
+				GenerateProofs: true,
+			})
+			idx.mtx.Unlock()
 			if err != nil {
 				select {
-				case pp.errCh <- err:
+				case pp.errCh <- fmt.Errorf("ApplyBatch at height %d..%d: %w",
+					batch.blocks[0].height, batch.blocks[len(batch.blocks)-1].height, err):
 				default:
 				}
 				ok = false
 				continue
 			}
-			storeCh <- si
+
+			for i := range batch.blocks {
+				blk := &batch.blocks[i]
+				res := &results[i]
+				storeCh <- storeItem{
+					roots:          res.Roots,
+					numLeaves:      res.NumLeaves,
+					proof:          res.Proof,
+					leafDatas:      blk.leafDatas,
+					createdIndexes: res.AddIndexes,
+					height:         blk.height,
+					numAdds:        blk.numAdds,
+					numDels:        blk.numDels,
+				}
+			}
 		}
 	}()
 
+	var pending []preprocessedBlock
+	flushEpoch := func() {
+		if len(pending) == 0 {
+			return
+		}
+		epochCh <- epochBatch{blocks: pending}
+		pending = nil
+	}
+
 	defer func() {
-		close(recordCh)
-		<-recordDone
+		flushEpoch()
+		close(epochCh)
+		<-applyDone
 		<-storeDone
 	}()
 
-	// LeafHasher is consumed synchronously inside this stage's loop, so a
-	// single instance can be reused across blocks. The hash buffers
-	// themselves now travel through recordCh and so must be fresh per
-	// block — reusing them here would race with record's consumption.
 	lh := bip182.NewLeafHasher()
 
 	for raw := range pp.rawCh {
-		// Re-post any pipeline error so the caller sees it, then exit.
 		select {
 		case err := <-pp.errCh:
 			select {
 			case pp.errCh <- err:
 			default:
 			}
+			pending = nil
 			return
 		default:
 		}
@@ -970,22 +999,22 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 				height, err):
 			default:
 			}
+			pending = nil
 			return
 		}
 		adds := blockchain.BlockToAddLeaves(raw.block, outskip, outCount)
 
-		// Release block and stxos early so GC can collect the large
-		// deserialized transaction data while we hash and record.
+		// Release block and stxos early so GC can collect transaction data.
 		raw.block = nil
 		raw.stxos = nil
 
 		delHashes := make([]utreexo.Hash, len(dels))
-		addHashes := make([]utreexo.Hash, len(adds))
 		for i := range dels {
 			delHashes[i] = lh.HashLeaf(&dels[i])
 		}
+		addLeaves := make([]utreexo.Leaf, len(adds))
 		for i := range adds {
-			addHashes[i] = lh.HashLeaf(&adds[i])
+			addLeaves[i] = utreexo.Leaf{Hash: lh.HashLeaf(&adds[i]), Remember: false}
 		}
 
 		var leafDatas []bip182.LeafData
@@ -993,20 +1022,26 @@ func (pp *proofPipeline) preprocess(idx *FlatUtreexoProofIndex) {
 			leafDatas = dels
 		}
 
-		recordCh <- recordItem{
-			delHashes: delHashes,
-			addHashes: addHashes,
+		if pending == nil {
+			pending = make([]preprocessedBlock, 0, pipelineEpochSize)
+		}
+		pending = append(pending, preprocessedBlock{
+			input: forest.BlockInput{
+				Adds:      addLeaves,
+				DelHashes: delHashes,
+			},
 			leafDatas: leafDatas,
 			height:    height,
 			numAdds:   len(adds),
 			numDels:   len(dels),
+		})
+		if len(pending) >= pipelineEpochSize {
+			flushEpoch()
 		}
 	}
 }
 
-// stop stops the background goroutines by closing rawCh and waiting for
-// the preprocess goroutine (and the recordAndProve + store goroutines
-// it owns) to drain and exit.
+// stop closes rawCh and waits for Preprocess, ApplyBatch, and Store to drain and exit.
 func (pp *proofPipeline) stop() {
 	close(pp.rawCh)
 	<-pp.doneCh
@@ -1024,34 +1059,8 @@ func (pp *proofPipeline) stopAndCheck() error {
 	}
 }
 
-// recordAndProve runs Forest.Record followed immediately by RehashAndProve for
-// a single block, returning a storeItem carrying that block's exact roots,
-// numLeaves, and proof. Runs in the forest goroutine, concurrent with the next
-// block's preprocess (stage 1) and the previous block's disk writes (stage 3).
-func (idx *FlatUtreexoProofIndex) recordAndProve(item recordItem) (storeItem, error) {
-	createdIndexes, delPositions, err := idx.utreexoState.state.Record(item.addHashes, item.delHashes)
-	if err != nil {
-		return storeItem{}, fmt.Errorf("Record at height %d: %w", item.height, err)
-	}
-	roots, numLeaves, proof, err := idx.utreexoState.state.RehashAndProve(delPositions)
-	if err != nil {
-		return storeItem{}, fmt.Errorf("RehashAndProve at height %d: %w", item.height, err)
-	}
-	return storeItem{
-		roots:          roots,
-		numLeaves:      numLeaves,
-		proof:          proof,
-		leafDatas:      item.leafDatas,
-		createdIndexes: createdIndexes,
-		height:         item.height,
-		numAdds:        item.numAdds,
-		numDels:        item.numDels,
-	}, nil
-}
-
-// store serializes and writes proof, roots, TTLs, and undo data to flat
-// files for a fully-generated block. Runs in the store goroutine,
-// concurrent with the next block's recordAndProve (stage 2).
+// store serializes and writes proof, roots, TTLs, and undo data to flat files
+// for one block produced by Stage 2 (forest.ApplyBatch).
 func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 	if err := idx.undoState.StoreData(item.height, emptyUndoBlock); err != nil {
 		return fmt.Errorf("store undoblock at height %d: %w", item.height, err)
@@ -1109,19 +1118,16 @@ func (idx *FlatUtreexoProofIndex) store(item storeItem) error {
 	return nil
 }
 
-// StartProofPipeline enables record mode with background proof generation.
-// ConnectBlock will use Forest.Record (fast, no hashing) and send proof
-// generation work to a background goroutine that calls RehashAndProve
-// concurrently with the next block's Record.
+// StartProofPipeline enables the 3-stage epoch proof pipeline (Preprocess ->
+// forest.ApplyBatch -> Store) for fast IBD catch-up.
 //
-// Call StopProofPipeline when done (e.g., after IBD) to drain pending
-// work and exit record mode.
+// Call StopProofPipeline when done (e.g., after IBD) to drain pending work and
+// resume single-block ConnectBlock mode.
 func (idx *FlatUtreexoProofIndex) StartProofPipeline() error {
-	// Keep the trailing prunedUndoBlockWindow (288) blocks on the
-	// synchronous Forest.Modify path in both archival and pruned modes so
-	// Forest.Undo unwinds reorgs cleanly (and pruned mode writes real undo
-	// records). Track this cutoff independently of record mode so resumed
-	// pruned catch-ups still write emptyUndoBlock before the window.
+	// In pruned mode, keep the trailing prunedUndoBlockWindow (288) blocks on
+	// synchronous ConnectBlock so real undo records are written. Archival mode
+	// runs all catch-up blocks through forest.ApplyBatch, which preserves full
+	// undo history and canonical proofs.
 	idx.catchUpUndoStartHeight = 0
 	if idx.chain != nil {
 		undoStart := idx.chain.BestSnapshot().Height - (prunedUndoBlockWindow - 1)
@@ -1130,28 +1136,16 @@ func (idx *FlatUtreexoProofIndex) StartProofPipeline() error {
 		}
 	}
 
-	// Forest.Modify (used by synchronous ConnectBlock and crash replay) leaves
-	// moved-up hashes in fully deleted subtrees that utreexo's record-mode
-	// deletion walk reads back as non-empty interior nodes. Until the utreexo
-	// library reconciles deleteSingle and record mode, only enter record mode
-	// on an empty forest and fall back to synchronous ConnectBlock when
-	// catching up an existing forest.
-	if idx.utreexoState.state.GetNumLeaves() > 0 {
+	if idx.proofPipeline != nil {
 		return nil
-	}
-	if err := idx.utreexoState.state.EnterRecordMode(); err != nil {
-		idx.catchUpUndoStartHeight = 0
-		return fmt.Errorf("EnterRecordMode: %w", err)
 	}
 	idx.proofPipeline = newProofPipeline(idx)
 	return nil
 }
 
 // connectBlockRecord is the fast path for ConnectBlock when the proof
-// pipeline is active. It sends the raw block to the preprocessing
-// goroutine, which handles all CPU-heavy work (DedupeBlock, LeafHash,
-// Record) off the main thread. The main thread does near-zero work,
-// allowing block loading to fully overlap with the pipeline.
+// pipeline is active. It sends the raw block to the preprocessing goroutine so
+// block loading overlaps with epoch batching and flat-file writes.
 func (idx *FlatUtreexoProofIndex) connectBlockRecord(_ database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
 
@@ -1162,12 +1156,14 @@ func (idx *FlatUtreexoProofIndex) connectBlockRecord(_ database.Tx, block *btcut
 	default:
 	}
 
-	// Send raw block to preprocessing goroutine. Select on doneCh so a
-	// preprocess goroutine that has already exited on its own error does
-	// not leave this send blocked forever on a full rawCh. In that case
-	// surface the pipeline error instead of hanging.
+	// Wrap the immutable MsgBlock in an independent btcutil.Block so the
+	// background preprocess goroutine does not race with other indexers
+	// lazily populating memoized fields (Transactions, Hash, Tx.Hash) on block.
+	blockCopy := btcutil.NewBlock(block.MsgBlock())
+	blockCopy.SetHeight(block.Height())
+
 	select {
-	case idx.proofPipeline.rawCh <- rawBlockItem{block: block, stxos: stxos}:
+	case idx.proofPipeline.rawCh <- rawBlockItem{block: blockCopy, stxos: stxos}:
 	case <-idx.proofPipeline.doneCh:
 		select {
 		case err := <-idx.proofPipeline.errCh:
@@ -1179,28 +1175,19 @@ func (idx *FlatUtreexoProofIndex) connectBlockRecord(_ database.Tx, block *btcut
 	return nil
 }
 
-// StopProofPipeline drains any pending proof work, exits record mode, and
-// stops the background goroutines. After this call, ConnectBlock resumes
-// using the normal Modify + Prove path.
+// StopProofPipeline drains any pending proof work and stops the background
+// pipeline goroutines. After this call, ConnectBlock resumes using the normal
+// single-block Prove + Modify path.
 func (idx *FlatUtreexoProofIndex) StopProofPipeline() error {
 	idx.catchUpUndoStartHeight = 0
 	if idx.proofPipeline == nil {
 		return nil
 	}
 
-	// Stop the pipeline and wait for it to drain all queued work. By the
-	// time the drain returns, the generate and store goroutines have
-	// finished RehashAndProve and disk writes for every block, so
-	// all intermediate hashes are persisted and the accumulator is fully
-	// built up.
 	err := idx.proofPipeline.stopAndCheck()
 	idx.proofPipeline = nil
 	if err != nil {
 		return fmt.Errorf("proof pipeline error: %w", err)
-	}
-
-	if err := idx.utreexoState.state.ExitRecordMode(); err != nil {
-		return fmt.Errorf("ExitRecordMode: %w", err)
 	}
 
 	log.Infof("Proof pipeline stopped: %d leaves, %d roots",
@@ -1210,17 +1197,13 @@ func (idx *FlatUtreexoProofIndex) StopProofPipeline() error {
 	return nil
 }
 
-// drainProofPipeline waits for every block already handed to the proof
-// pipeline to be recorded, rehashed, and stored, then restarts the pipeline
-// goroutines so ConnectBlock can keep feeding blocks. Flush calls this
-// before committing: the WAL commit is labeled with a block hash, and crash
-// recovery replays the blocks after that label on top of the committed
-// state, so the committed state must be exactly the post-block state of the
-// label. While the pipeline is mid-flight it runs tens of blocks behind.
-// On a pipeline error the pipeline is torn down and the error returned. The
-// forest must not be flushed in that case since its state stops short of
-// any label the caller could supply.
-func (idx *FlatUtreexoProofIndex) drainProofPipeline() error {
+// DrainProofPipeline flushes and stores every block already handed to the proof
+// pipeline (Preprocess -> ApplyBatch -> Store flat files), then restarts the
+// pipeline so ConnectBlock can keep feeding blocks. Manager.Init invokes this
+// before committing indexerHeights so a crash never leaves the main DB tip
+// ahead of proof_flat/roots_flat, and Flush invokes it before committing the
+// forest superblock.
+func (idx *FlatUtreexoProofIndex) DrainProofPipeline() error {
 	if idx.proofPipeline == nil {
 		return nil
 	}

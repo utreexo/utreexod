@@ -34,11 +34,11 @@ type NeedsInputser interface {
 }
 
 // ProofPipeliner is an optional interface that indexers can implement to
-// enable record mode with background proof generation during catch-up.
-// When enabled, ConnectBlock uses Forest.Record (no hashing) and a
-// background goroutine runs RehashAndProve concurrently.
+// enable multi-block epoch batching with background proof generation during
+// catch-up (Preprocess -> forest.ApplyBatch -> Store).
 type ProofPipeliner interface {
 	StartProofPipeline() error
+	DrainProofPipeline() error
 	StopProofPipeline() error
 }
 
