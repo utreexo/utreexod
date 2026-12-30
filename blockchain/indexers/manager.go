@@ -423,6 +423,9 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	bestHeight := chain.BestSnapshot().Height
 	lowestHeight := bestHeight
 	indexerHeights := make([]int32, len(m.enabledIndexes))
+	indexerTipHashes := make([]chainhash.Hash, len(m.enabledIndexes))
+	committedHeights := make([]int32, len(m.enabledIndexes))
+	indexerDirty := make([]bool, len(m.enabledIndexes))
 	err = m.db.View(func(dbTx database.Tx) error {
 		for i, indexer := range m.enabledIndexes {
 			idxKey := indexer.Key()
@@ -434,6 +437,8 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 			log.Debugf("Current %s tip (height %d, hash %v)",
 				indexer.Name(), height, hash)
 			indexerHeights[i] = height
+			indexerTipHashes[i] = *hash
+			committedHeights[i] = height
 			if height < lowestHeight {
 				lowestHeight = height
 			}
@@ -464,19 +469,40 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	progressLogger := newBlockProgressLogger("Indexed", log)
 
 	// At this point, one or more indexes are behind the current best chain
-	// tip and need to be caught up, so log the details and loop through
-	// each block that needs to be indexed.
+	// tip and need to be caught up, so log the details and catch them up.
 	log.Infof("Catching up indexes from height %d to %d", lowestHeight,
 		bestHeight)
 
-	// Start the proof pipeline for any indexers that support it.
-	// This enables record mode (fast, no hashing) with background
-	// proof generation during catch-up.
+	// Solo RangeCatchUper fast path: when only a single indexer is behind and
+	// implements RangeCatchUper (the standard archival/pruned FlatUtreexoProofIndex
+	// bridge catch-up), run its overlapped super-window bulk engine directly.
+	var behindIdxs []int
+	for i := range m.enabledIndexes {
+		if indexerHeights[i] < bestHeight {
+			behindIdxs = append(behindIdxs, i)
+		}
+	}
+	if len(behindIdxs) == 1 {
+		onlyIdx := behindIdxs[0]
+		indexer := m.enabledIndexes[onlyIdx]
+		if rcu, ok := indexer.(RangeCatchUper); ok {
+			commitTip := func(hash chainhash.Hash, height int32) error {
+				return m.db.Update(func(dbTx database.Tx) error {
+					return dbPutIndexerTip(dbTx, indexer.Key(), &hash, height)
+				})
+			}
+			if err := rcu.CatchUpRange(chain, indexerHeights[onlyIdx]+1, bestHeight, commitTip, interrupt); err != nil {
+				return err
+			}
+			log.Infof("Indexes caught up to height %d", bestHeight)
+			return nil
+		}
+	}
+
+	// Co-indexed / generic catch-up path.
 	//
-	// Stop the pipelines on any early return below so a failed catch-up
-	// does not leak the pipeline goroutines or leave a forest in record
-	// mode. On the normal and interrupt exits the pipelines are already
-	// stopped by the time this runs, so it is a no-op there.
+	// Start the proof pipeline for any indexers that support it and guarantee
+	// cleanup on any early return.
 	defer func() {
 		for _, indexer := range m.enabledIndexes {
 			if pp, ok := indexer.(ProofPipeliner); ok {
@@ -504,189 +530,229 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		}
 	}
 
-	// Prefetch blocks (and optionally spend journals) ahead of the main
-	// loop. This overlaps DB I/O + deserialization with the pipeline's
-	// computation, using an additional core.
-	type prefetchedBlock struct {
-		block     *btcutil.Block
-		spentTxos []blockchain.SpentTxOut
-		err       error
-	}
-	const prefetchBuffer = 32
-	prefetchCh := make(chan prefetchedBlock, prefetchBuffer)
-	go func() {
-		defer close(prefetchCh)
-		for h := lowestHeight + 1; h <= bestHeight; h++ {
-			block, err := chain.BlockByHeight(h)
+	// Parallel block prefetcher (up to 6 workers reading & decoding chunks).
+	prefetcher := newBlockPrefetcher(chain, lowestHeight+1, bestHeight, needsInputs, 6, 32, 16)
+	defer prefetcher.Stop()
+
+	commitPipelinerTip := func(i int, indexer Indexer, pp ProofPipeliner) (chainhash.Hash, int32, bool, error) {
+		storedHash, storedHeight, valid := pp.StoredTip()
+		if !valid {
+			return chainhash.Hash{}, -1, false, nil
+		}
+		if storedHeight > committedHeights[i] {
+			err := m.db.Update(func(dbTx database.Tx) error {
+				return dbPutIndexerTip(dbTx, indexer.Key(), &storedHash, storedHeight)
+			})
 			if err != nil {
-				prefetchCh <- prefetchedBlock{err: err}
-				return
+				return chainhash.Hash{}, -1, false, err
 			}
-			var stxos []blockchain.SpentTxOut
-			if needsInputs {
-				stxos, err = chain.FetchSpendJournal(block.Block)
-				if err != nil {
-					prefetchCh <- prefetchedBlock{err: err}
-					return
+			committedHeights[i] = storedHeight
+		}
+		return storedHash, storedHeight, true, nil
+	}
+
+	// Deadlock-free co-indexed loop: gather up to batchSize (128) prefetched
+	// blocks, commit all non-pipelined sibling indexers in one m.db.Update
+	// (immediately releasing db.writeLock), then feed the connected blocks to
+	// ProofPipeliner indexers outside any open database.Tx.
+	const batchSize = 128
+	var carry []blockchain.PrefetchedBlock
+	prefetchEOF := false
+	var lastBlockHash *chainhash.Hash
+
+	for !prefetchEOF || len(carry) > 0 {
+		batch := make([]blockchain.PrefetchedBlock, 0, batchSize)
+		for len(batch) < batchSize {
+			if len(carry) == 0 {
+				if prefetchEOF {
+					break
+				}
+				chunk, ok, ferr := prefetcher.NextChunk()
+				if ferr != nil {
+					return ferr
+				}
+				if !ok {
+					prefetchEOF = true
+					break
+				}
+				carry = chunk
+			}
+			take := len(carry)
+			if rem := batchSize - len(batch); take > rem {
+				take = rem
+			}
+			batch = append(batch, carry[:take]...)
+			carry = carry[take:]
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		// Step 1: Connect non-pipelined sibling indexers in one m.db.Update
+		// transaction and release db.writeLock immediately. Stop right after
+		// any block that trips interrupt so sibling and pipelined indexers
+		// stop at the exact same height.
+		processedCount := 0
+		interrupted := false
+		if err := m.db.Update(func(dbTx database.Tx) error {
+			for k := range batch {
+				blk := batch[k].Block
+				h := batch[k].Height
+				stxos := batch[k].SpentTxos
+
+				for i, indexer := range m.enabledIndexes {
+					if indexerHeights[i] >= h {
+						continue
+					}
+					if _, isPipeliner := indexer.(ProofPipeliner); isPipeliner {
+						continue
+					}
+					if err := dbIndexConnectBlock(dbTx, indexer, blk, stxos); err != nil {
+						return err
+					}
+					indexerHeights[i] = h
+					indexerTipHashes[i] = batch[k].Hash
+					committedHeights[i] = h
+					indexerDirty[i] = true
+				}
+				processedCount = k + 1
+				if interruptRequested(interrupt) {
+					interrupted = true
+					break
 				}
 			}
-			prefetchCh <- prefetchedBlock{block: block.Block, spentTxos: stxos}
-		}
-	}()
-
-	// Batch DB transactions: accumulate index tip updates across multiple
-	// blocks and commit every batchSize blocks. This dramatically reduces
-	// the overhead of per-block transaction open/commit during IBD.
-	const batchSize = 128
-	var batchTx database.Tx
-	batchCount := 0
-
-	commitBatch := func() error {
-		if batchTx == nil {
 			return nil
+		}); err != nil {
+			return err
 		}
-		// Drain and store any pipelined proof epochs before committing
-		// indexerHeights so a crash never leaves the main DB tip ahead of
-		// proof_flat/roots_flat.
-		for _, indexer := range m.enabledIndexes {
+
+		processed := batch[:processedCount]
+
+		// Step 2: Feed connected blocks to ProofPipeliner indexers OUTSIDE any
+		// open database.Tx so pipeliner flushes/commits can never deadlock on
+		// db.writeLock.
+		for k := range processed {
+			blk := processed[k].Block
+			h := processed[k].Height
+			blkHash := processed[k].Hash
+			stxos := processed[k].SpentTxos
+
+			for i, indexer := range m.enabledIndexes {
+				if indexerHeights[i] >= h {
+					continue
+				}
+				if _, isPipeliner := indexer.(ProofPipeliner); !isPipeliner {
+					continue
+				}
+				if !indexerTipHashes[i].IsEqual(&blk.MsgBlock().Header.PrevBlock) {
+					return AssertError(fmt.Sprintf("dbIndexConnectBlock must be "+
+						"called with a block that extends the current index "+
+						"tip (%s, tip %s, block %s)", indexer.Name(),
+						&indexerTipHashes[i], &blkHash))
+				}
+				if err := indexer.ConnectBlock(nil, blk, stxos); err != nil {
+					return err
+				}
+				indexerHeights[i] = h
+				indexerTipHashes[i] = blkHash
+				indexerDirty[i] = true
+			}
+
+			progressLogger.LogBlockHeight(blk)
+			hCopy := blkHash
+			lastBlockHash = &hCopy
+		}
+
+		// Step 3: Persist updated pipeliner StoredTip and flush any indexers
+		// whose dirty budget is exceeded.
+		for i, indexer := range m.enabledIndexes {
 			if pp, ok := indexer.(ProofPipeliner); ok {
+				if !indexerDirty[i] {
+					continue
+				}
+				if _, _, _, err := commitPipelinerTip(i, indexer, pp); err != nil {
+					return err
+				}
+				if !pp.FlushNeeded() {
+					continue
+				}
 				if err := pp.DrainProofPipeline(); err != nil {
-					_ = batchTx.Rollback()
-					batchTx = nil
-					batchCount = 0
+					return err
+				}
+				drainedHash, drainedHeight, valid, err := commitPipelinerTip(i, indexer, pp)
+				if err != nil {
+					return err
+				}
+				if !valid || drainedHeight != indexerHeights[i] || !drainedHash.IsEqual(&indexerTipHashes[i]) {
+					return fmt.Errorf("proof pipeline drained to %s (%d), expected %s (%d)",
+						&drainedHash, drainedHeight, &indexerTipHashes[i], indexerHeights[i])
+				}
+				if err := indexer.Flush(&drainedHash, blockchain.FlushRequired, true); err != nil {
+					return err
+				}
+				continue
+			}
+
+			if lastBlockHash != nil && indexerTipHashes[i].IsEqual(lastBlockHash) {
+				if err := indexer.Flush(lastBlockHash, blockchain.FlushIfNeeded, true); err != nil {
 					return err
 				}
 			}
 		}
-		err := batchTx.Commit()
-		batchTx = nil
-		batchCount = 0
-		return err
-	}
 
-	rollbackBatch := func() {
-		if batchTx != nil {
-			_ = batchTx.Rollback()
-			batchTx = nil
-			batchCount = 0
-		}
-	}
-
-	// lastBlockHash is the most recent block connected to the indexes,
-	// used to label the final flush after the loop.
-	var lastBlockHash *chainhash.Hash
-
-	for height := lowestHeight + 1; height <= bestHeight; height++ {
-		// Read prefetched block.
-		pf := <-prefetchCh
-		if pf.err != nil {
-			rollbackBatch()
-			return pf.err
-		}
-		block := pf.block
-
-		// Open a new batch transaction if needed.
-		if batchTx == nil {
-			batchTx, err = m.db.Begin(true)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Connect the block for all indexes that need it.
-		spentTxos := pf.spentTxos
-		for i, indexer := range m.enabledIndexes {
-			// Skip indexes that don't need to be updated with this
-			// block.
-			if indexerHeights[i] >= height {
-				continue
-			}
-
-			if err := dbIndexConnectBlock(
-				batchTx, indexer, block, spentTxos,
-			); err != nil {
-				rollbackBatch()
-				return err
-			}
-			indexerHeights[i] = height
-		}
-		batchCount++
-
-		// Commit batch when full, then flush indexes.
-		if batchCount >= batchSize {
-			if err := commitBatch(); err != nil {
-				return err
-			}
-
-			// Check for flush after each batch commit so the DB
-			// tip is always consistent with the utreexo state.
-			err = m.Flush(block.Hash(), blockchain.FlushIfNeeded, true)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Log indexing progress.
-		progressLogger.LogBlockHeight(block)
-
-		if interruptRequested(interrupt) {
-			// Commit any pending batch before shutting down.
-			if err := commitBatch(); err != nil {
-				log.Errorf("Error committing batch on interrupt: %v", err)
-			}
-
-			// Drain the proof pipelines and exit record mode so the
-			// flush below commits a state that matches its label. A
-			// pipeline that reports an error stopped short of a full
-			// block, so flushing would mislabel the committed state.
-			// Skip the flush and leave the last consistent state on
-			// disk for the startup replay to build on.
+		if interrupted || interruptRequested(interrupt) {
 			flushable := true
-			for _, indexer := range m.enabledIndexes {
+			for i, indexer := range m.enabledIndexes {
 				if pp, ok := indexer.(ProofPipeliner); ok {
 					if err := pp.StopProofPipeline(); err != nil {
 						log.Errorf("Error stopping proof pipeline "+
 							"on interrupt: %v", err)
 						flushable = false
+						continue
+					}
+					if indexerDirty[i] {
+						if _, _, _, err := commitPipelinerTip(i, indexer, pp); err != nil {
+							log.Errorf("Error committing drained tip "+
+								"on interrupt: %v", err)
+							flushable = false
+						}
 					}
 				}
 			}
 
-			if flushable {
-				// Use FlushRequired to ensure the main database is flushed
-				// before the utreexo state. This prevents the utreexo
-				// consistency hash from getting ahead of the persisted
-				// indexer tip.
-				err = m.Flush(block.Hash(), blockchain.FlushRequired, true)
+			if flushable && lastBlockHash != nil {
+				err = m.Flush(lastBlockHash, blockchain.FlushRequired, true)
 				if err != nil {
 					log.Errorf("Error while flushing indexes on interrupt: %v", err)
 				}
 			}
 			return errInterruptRequested
 		}
-
-		lastBlockHash = block.Hash()
 	}
 
-	// Commit any remaining batch.
-	if err := commitBatch(); err != nil {
-		return err
-	}
-
-	// Stop the proof pipeline for any indexers that support it.
-	// This drains pending work and exits record mode.
-	for _, indexer := range m.enabledIndexes {
+	// Stop the proof pipeline for any indexers that support it and commit
+	// their exact drained tips to LevelDB before the final flush.
+	for i, indexer := range m.enabledIndexes {
 		if pp, ok := indexer.(ProofPipeliner); ok {
 			if err := pp.StopProofPipeline(); err != nil {
 				return err
+			}
+			if indexerDirty[i] {
+				drainedHash, drainedHeight, valid, err := commitPipelinerTip(i, indexer, pp)
+				if err != nil {
+					return err
+				}
+				if !valid || drainedHeight != indexerHeights[i] || !drainedHash.IsEqual(&indexerTipHashes[i]) {
+					return fmt.Errorf("proof pipeline stopped at %s (%d), expected %s (%d)",
+						&drainedHash, drainedHeight, &indexerTipHashes[i], indexerHeights[i])
+				}
 			}
 		}
 	}
 
 	// Make the caught-up state durable. The pipelines have drained and
-	// exited record mode, so this flush commits a fully-applied state
-	// labeled with the last indexed block. The record-mode exit would
-	// otherwise stay cache-only until some unrelated later flush.
+	// exited pipeline mode, so this flush commits a fully-applied state
+	// labeled with the last indexed block.
 	if lastBlockHash != nil {
 		if err := m.Flush(lastBlockHash, blockchain.FlushRequired, true); err != nil {
 			return err

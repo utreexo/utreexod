@@ -251,8 +251,25 @@ func (idx *FlatUtreexoProofIndex) flushUtreexoState(bestHash *chainhash.Hash) er
 
 // CloseUtreexoState flushes and closes the utreexo database state.
 func (idx *FlatUtreexoProofIndex) CloseUtreexoState() error {
-	bestHash := idx.chain.BestSnapshot().Hash
-	return idx.utreexoState.state.Close(bestHash)
+	var stopErr error
+	if idx.proofPipeline != nil {
+		stopErr = idx.StopProofPipeline()
+	}
+
+	var bestHash chainhash.Hash
+	if storedHash, _, valid := idx.StoredTip(); valid {
+		bestHash = storedHash
+	} else if consistencyHash, err := idx.utreexoState.state.ReadConsistencyHash(); err == nil && consistencyHash != [32]byte{} {
+		bestHash = chainhash.Hash(consistencyHash)
+	} else if idx.chain != nil {
+		bestHash = idx.chain.BestSnapshot().Hash
+	}
+
+	closeErr := idx.utreexoState.state.Close(bestHash)
+	if stopErr != nil {
+		return stopErr
+	}
+	return closeErr
 }
 
 // serializeUndoBlock serializes all the data that's needed for undoing a full utreexo state
@@ -368,70 +385,7 @@ func (us *UtreexoState) initConsistentUtreexoState(chain *blockchain.BlockChain,
 		"consistent at block %s (%d) but the index tip is at block %s (%d),  This may "+
 		"take a long time...", savedHash.String(), currentHeight, tipHash.String(), tipHeight)
 
-	for h := currentHeight + 1; h <= tipHeight; h++ {
-		// Don't include genesis blocks.
-		if h == 0 {
-			continue
-		}
-
-		block, err := chain.BlockByHeight(h)
-		if err != nil {
-			return err
-		}
-
-		stxos, err := chain.FetchSpendJournal(block.Block)
-		if err != nil {
-			return err
-		}
-
-		_, outCount, inskip, outskip := blockchain.DedupeBlock(block.Block)
-		dels, err := blockchain.BlockToDelLeaves(stxos, chain, block.Block, inskip)
-		if err != nil {
-			return err
-		}
-		adds := blockchain.BlockToAddLeaves(block.Block, outskip, outCount)
-
-		ud, err := bip183.GenerateUData(dels, us.state)
-		if err != nil {
-			return err
-		}
-		delHashes := make([]utreexo.Hash, len(ud.LeafDatas))
-		for i := range delHashes {
-			delHashes[i] = ud.LeafDatas[i].LeafHash()
-		}
-
-		addHashes := make([]utreexo.Leaf, 0, len(adds))
-		for _, add := range adds {
-			addHashes = append(addHashes, utreexo.Leaf{Hash: add.LeafHash(), Remember: false})
-		}
-
-		if us.config.Pruned {
-			err := us.state.Modify(addHashes, delHashes, ud.AccProof)
-			if err != nil {
-				return err
-			}
-		} else {
-			createIndexes, err := us.state.ModifyAndReturnTTLs(addHashes, delHashes, ud.AccProof)
-			if err != nil {
-				return err
-			}
-
-			err = writeTTLs(block.Height(), createIndexes, ud.LeafDatas, ttlIdx)
-			if err != nil {
-				return err
-			}
-		}
-
-		if us.state.FlushNeeded() {
-			log.Infof("Flushing the utreexo state to disk...")
-			err = us.state.Flush(*block.Hash())
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return replayForestFastForward(us, chain, ttlIdx, currentHeight+1, tipHeight)
 }
 
 // InitUtreexoState returns an initialized utreexo state. If there isn't an

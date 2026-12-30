@@ -68,6 +68,25 @@ func (ps *ProofStats) UpdateUDStats(excludeAccProof bool, ud *bip183.UData) {
 	ps.BlockProofOverheadSum += overhead
 }
 
+// UpdateBlockSizes updates all block proof statistics in O(1) from
+// already-encoded counts and byte sizes without walking UData.
+func (ps *ProofStats) UpdateBlockSizes(delCount, tgCount, tgSize, ldCount, ldSize,
+	proofCount, proofSize uint64, blockHeight uint64) {
+
+	ps.TotalDels += delCount
+	ps.TgSize += tgSize
+	ps.TgCount += tgCount
+	ps.LdSize += ldSize
+	ps.LdCount += ldCount
+	ps.ProofSize += proofSize
+	ps.ProofCount += proofCount
+	if tgCount > 0 {
+		ps.BlockProofOverheadSum += float64(proofCount) / float64(tgCount)
+	}
+	ps.BlockProofCount++
+	ps.BlockHeight = blockHeight
+}
+
 // LogProofStats outputs a log of the proof statistics.
 func (ps *ProofStats) LogProofStats() {
 	log.Infof("height %d: totalDels %d, ldSize %d, ldCount %d, tgSize %d, tgCount %d, proofSize %d, proofCount %d",
