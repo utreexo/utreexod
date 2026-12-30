@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/utreexo/utreexo"
@@ -101,6 +102,22 @@ func (ud *UData) Serialize(w io.Writer) error {
 	}
 
 	return SerializeUtxoData(w, ud.LeafDatas)
+}
+
+// AppendUtxoData appends leafDatas in compact serialization format (bit-for-bit
+// identical to SerializeUtxoData) directly to dst without io.Writer or
+// btcdwire.ScratchPool overhead.
+func AppendUtxoData(dst []byte, leafDatas []bip182.LeafData) ([]byte, error) {
+	dst = slices.Grow(dst, 9+len(leafDatas)*16)
+	dst = appendVarInt(dst, uint64(len(leafDatas)))
+	var err error
+	for i := range leafDatas {
+		dst, err = AppendLeafDataCompact(dst, &leafDatas[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
 // SerializeUtxoData encodes the passed in leafdatas using the compact serialization

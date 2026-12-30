@@ -5,8 +5,10 @@
 package bip183
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -14,6 +16,44 @@ import (
 	"github.com/utreexo/utreexo"
 	"github.com/utreexo/utreexod/internal/btcdwire"
 )
+
+// appendVarInt appends val encoded as a Bitcoin variable-length integer to dst.
+func appendVarInt(dst []byte, val uint64) []byte {
+	switch {
+	case val < 0xfd:
+		return append(dst, byte(val))
+	case val <= 0xffff:
+		return binary.LittleEndian.AppendUint16(append(dst, 0xfd), uint16(val))
+	case val <= 0xffffffff:
+		return binary.LittleEndian.AppendUint32(append(dst, 0xfe), uint32(val))
+	default:
+		return binary.LittleEndian.AppendUint64(append(dst, 0xff), val)
+	}
+}
+
+// AppendProofTargets appends the serialized proof targets (bit-for-bit
+// identical to ProofTargetsSerialize) directly to dst without io.Writer
+// or sync.Pool overhead.
+func AppendProofTargets(dst []byte, targets []uint64) []byte {
+	dst = slices.Grow(dst, 9+len(targets)*5)
+	dst = appendVarInt(dst, uint64(len(targets)))
+	for _, t := range targets {
+		dst = appendVarInt(dst, t)
+	}
+	return dst
+}
+
+// AppendProofHashes appends the serialized proof hashes (bit-for-bit
+// identical to ProofHashesSerialize) directly to dst without io.Writer
+// or sync.Pool overhead.
+func AppendProofHashes(dst []byte, hashes []utreexo.Hash) []byte {
+	dst = slices.Grow(dst, 9+len(hashes)*32)
+	dst = appendVarInt(dst, uint64(len(hashes)))
+	for i := range hashes {
+		dst = append(dst, hashes[i][:]...)
+	}
+	return dst
+}
 
 // BatchProofSerializeTargetSize returns how many bytes it would take to serialize all
 // the targets in the batch proof.
@@ -91,8 +131,8 @@ func ProofHashesSerialize(w io.Writer, hashes []utreexo.Hash) error {
 	}
 
 	// then the rest is just hashes
-	for _, h := range hashes {
-		_, err = w.Write(h[:])
+	for i := range hashes {
+		_, err = w.Write(hashes[i][:])
 		if err != nil {
 			return err
 		}

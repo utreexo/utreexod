@@ -5,6 +5,7 @@
 package bip183
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 
@@ -129,6 +130,43 @@ func LeafDataSerializeSizeCompact(l *bip182.LeafData) int {
 	// header code 4 bytes + amount 8 bytes + pkscript.
 	return 12 + PkScriptSerializeSizeCompact(
 		l.ReconstructablePkType, l.PkScript)
+}
+
+// AppendLeafDataCompact appends l in compact serialization format (bit-for-bit
+// identical to LeafDataSerializeCompact) directly to dst without io.Writer or
+// btcdwire.ScratchPool overhead.
+func AppendLeafDataCompact(dst []byte, l *bip182.LeafData) ([]byte, error) {
+	if l.IsUnconfirmed() {
+		return dst, nil
+	}
+
+	if uint32(len(l.PkScript)) > bip182.MaxScriptSize {
+		return nil, btcdwire.NewMessageError("LeafData SerializeCompact", "pkScript too long")
+	}
+
+	hcb := l.Height << 1
+	if l.IsCoinBase {
+		hcb |= 1
+	}
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(hcb))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(l.Amount))
+
+	switch l.ReconstructablePkType {
+	case bip182.OtherTy:
+		dst = append(dst, 0x0)
+		dst = appendVarInt(dst, uint64(len(l.PkScript)))
+		dst = append(dst, l.PkScript...)
+	case bip182.PubKeyHashTy:
+		dst = append(dst, 0x1)
+	case bip182.WitnessV0PubKeyHashTy:
+		dst = append(dst, 0x2)
+	case bip182.ScriptHashTy:
+		dst = append(dst, 0x3)
+	case bip182.WitnessV0ScriptHashTy:
+		dst = append(dst, 0x4)
+	}
+
+	return dst, nil
 }
 
 // LeafDataSerializeCompact encodes the LeafData to w using the compact leaf
