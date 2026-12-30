@@ -168,7 +168,8 @@ func (l *LeafData) LeafHash() [32]byte {
 // sync.Pool contention. Create one per goroutine via NewLeafHasher.
 type LeafHasher struct {
 	digest hash.Hash
-	buf    [8]byte // scratch for uint32/uint64 encoding
+	buf    [8]byte  // scratch for uint32/uint64 encoding
+	sumBuf [32]byte // scratch for digest.Sum to avoid per-leaf heap allocs
 }
 
 // NewLeafHasher creates a LeafHasher with its own SHA-512/256 state.
@@ -204,7 +205,8 @@ func (lh *LeafHasher) HashLeaf(l *LeafData) [32]byte {
 	lh.writeVarInt(d, uint64(len(l.PkScript)))
 	d.Write(l.PkScript)
 
-	return *(*[32]byte)(d.Sum(nil))
+	d.Sum(lh.sumBuf[:0])
+	return lh.sumBuf
 }
 
 // writeVarInt writes a Bitcoin-style variable-length integer directly to w.
