@@ -1664,6 +1664,143 @@ func (b *BlockChain) BlockByHeight(blockHeight int32) (*utreexoblock.Block, erro
 	return block, err
 }
 
+// PrefetchedBlock holds a decoded block and its optional spend journal entries
+// loaded in bulk by FetchBlockChunk.
+type PrefetchedBlock struct {
+	Block     *btcutil.Block
+	Hash      chainhash.Hash
+	Height    int32
+	SpentTxos []SpentTxOut
+}
+
+// BlockHashSnapshot returns a copy of main-chain block hashes for heights
+// [0 .. maxHeight] acquired under a single chainView read lock.
+//
+// This function is safe for concurrent access.
+func (b *BlockChain) BlockHashSnapshot(maxHeight int32) ([]chainhash.Hash, error) {
+	if maxHeight < 0 {
+		return nil, errNotInMainChain(fmt.Sprintf("no block at height %d exists", maxHeight))
+	}
+
+	b.bestChain.mtx.RLock()
+	if int(maxHeight) >= len(b.bestChain.nodes) {
+		b.bestChain.mtx.RUnlock()
+		return nil, errNotInMainChain(fmt.Sprintf("no block at height %d exists", maxHeight))
+	}
+	hashes := make([]chainhash.Hash, maxHeight+1)
+	for h := int32(0); h <= maxHeight; h++ {
+		hashes[h] = b.bestChain.nodes[h].hash
+	}
+	b.bestChain.mtx.RUnlock()
+
+	return hashes, nil
+}
+
+// FetchBlockChunk reads up to maxBlocks (stopping once cumulative raw bytes
+// reach maxBytes, after reading at least one block) starting at startHeight
+// under a single chainLock.RLock and a single database.View transaction, then
+// decodes the blocks and optional spend journals outside the locks.
+//
+// This function is safe for concurrent access.
+func (b *BlockChain) FetchBlockChunk(startHeight, maxBlocks int32, maxBytes int,
+	needInputs bool) ([]PrefetchedBlock, error) {
+
+	if maxBlocks <= 0 {
+		return nil, nil
+	}
+
+	type rawBlockEntry struct {
+		hash     chainhash.Hash
+		height   int32
+		blkBytes []byte
+		sjBytes  []byte
+	}
+
+	var raws []rawBlockEntry
+	b.chainLock.RLock()
+	b.bestChain.mtx.RLock()
+	if startHeight < 0 || int(startHeight) >= len(b.bestChain.nodes) {
+		b.bestChain.mtx.RUnlock()
+		b.chainLock.RUnlock()
+		return nil, errNotInMainChain(fmt.Sprintf("no block at height %d exists", startHeight))
+	}
+	endHeight := startHeight + maxBlocks - 1
+	if maxH := int32(len(b.bestChain.nodes) - 1); endHeight > maxH {
+		endHeight = maxH
+	}
+	count := int(endHeight - startHeight + 1)
+	nodes := make([]*blockNode, count)
+	copy(nodes, b.bestChain.nodes[startHeight:endHeight+1])
+	b.bestChain.mtx.RUnlock()
+
+	raws = make([]rawBlockEntry, 0, count)
+	err := b.db.View(func(dbTx database.Tx) error {
+		totalBytes := 0
+		for _, node := range nodes {
+			blkBytes, err := dbTx.FetchBlock(&node.hash)
+			if err != nil {
+				return err
+			}
+			var sjBytes []byte
+			if needInputs {
+				sjBytes, err = dbTx.FetchSpendJournal(&node.hash)
+				if err != nil {
+					return err
+				}
+			}
+			raws = append(raws, rawBlockEntry{
+				hash:     node.hash,
+				height:   node.height,
+				blkBytes: blkBytes,
+				sjBytes:  sjBytes,
+			})
+			totalBytes += len(blkBytes) + len(sjBytes)
+			if maxBytes > 0 && totalBytes >= maxBytes {
+				break
+			}
+		}
+		return nil
+	})
+	b.chainLock.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]PrefetchedBlock, len(raws))
+	for i := range raws {
+		r := &raws[i]
+		btcBlock, err := btcutil.NewBlockFromBytes(r.blkBytes)
+		if err != nil {
+			return nil, err
+		}
+		btcBlock.SetHeight(r.height)
+		var stxos []SpentTxOut
+		if needInputs {
+			blockTxns := btcBlock.MsgBlock().Transactions[1:]
+			stxos, err = deserializeSpendJournalEntry(r.sjBytes, blockTxns)
+			if err != nil {
+				if isDeserializeErr(err) {
+					return nil, database.Error{
+						ErrorCode: database.ErrCorruption,
+						Description: fmt.Sprintf("corrupt spend "+
+							"information for %v: %v", &r.hash, err),
+					}
+				}
+				return nil, err
+			}
+		}
+		out[i] = PrefetchedBlock{
+			Block:     btcBlock,
+			Hash:      r.hash,
+			Height:    r.height,
+			SpentTxos: stxos,
+		}
+		r.blkBytes = nil
+		r.sjBytes = nil
+	}
+	return out, nil
+}
+
 // BlockByHash returns the block from the main chain with the given hash with
 // the appropriate chain height set.
 //
