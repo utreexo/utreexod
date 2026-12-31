@@ -1284,7 +1284,7 @@ func (sp *serverPeer) OnGetUtreexoProof(_ *peer.Peer, msg *bip183.MsgGetUtreexoP
 
 	// If we're pruned and the requested block is beyond the point where pruned blocks
 	// are able to serve blocks, just ignore the message.
-	if cfg.Prune != 0 && height >= sp.server.chain.BestSnapshot().Height-288 {
+	if cfg.Prune != 0 && height < sp.server.chain.BestSnapshot().Height-288 {
 		return
 	}
 
